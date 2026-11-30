@@ -27,17 +27,43 @@ import (
 	"github.com/enfein/mieru/v3/apis/model"
 )
 
+// earlyConnHandshakeTimeout is the total budget of the lazy handshake that the
+// first Write (or CloseWrite) performs.
+//
+// It is measured from the start of the handshake and covers the response read
+// only; the request write still runs under whatever deadline the application
+// put on the connection, because this layer cannot read an existing deadline
+// back and must not silently replace the application's own bound. In no-wait
+// mode the handshake happens inside the application's Write call, so the
+// application is the one that owns that write's timer.
+const earlyConnHandshakeTimeout = 10 * time.Second
+
 // EarlyConn implements net.Conn interface.
 // When the Write() method on the net.Conn is called for the first time,
 // it performs the initial handshake and writes
 // the request to the peer within the same network packet.
 type EarlyConn struct {
 	net.Conn
-	request       atomic.Pointer[model.Request]
-	peerResponse  atomic.Pointer[model.Response]
+	request      atomic.Pointer[model.Request]
+	peerResponse atomic.Pointer[model.Response]
+
+	// handshakeOnce runs the lazy handshake exactly once. handshakeDone closes
+	// handshaked exactly once. They are separate because Close must be able to
+	// wake a blocked Read even while another goroutine is still performing the
+	// handshake: going through handshakeOnce would make Close wait for a peer
+	// that may never answer (bounded only by the handshake timeout), which is
+	// the opposite of a prompt close.
 	handshakeOnce sync.Once
-	handshakeErr  error
-	handshaked    chan struct{}
+	handshakeDone sync.Once
+
+	// handshakeErr is written by the goroutine that runs the handshake and read
+	// by Read when handshaked is closed. Close can close handshaked while the
+	// handshake is still unwinding, so the field is mutex-protected instead of
+	// relying on the channel close as the only happens-before edge.
+	errMu        sync.Mutex
+	handshakeErr error
+
+	handshaked chan struct{}
 }
 
 // NewEarlyConn creates a new EarlyConn.
@@ -62,8 +88,8 @@ func (c *EarlyConn) SetRequest(request *model.Request) {
 // It waits for the handshake to complete.
 func (c *EarlyConn) Read(b []byte) (n int, err error) {
 	<-c.handshaked
-	if c.handshakeErr != nil {
-		return 0, c.handshakeErr
+	if err = c.getHandshakeError(); err != nil {
+		return 0, err
 	}
 	return c.Conn.Read(b)
 }
@@ -74,13 +100,13 @@ func (c *EarlyConn) Read(b []byte) (n int, err error) {
 func (c *EarlyConn) Write(b []byte) (n int, err error) {
 	var writtenDuringHandshake bool
 	c.handshakeOnce.Do(func() {
-		c.handshakeErr = c.doHandshakeAndWrite(b)
-		close(c.handshaked)
+		c.setHandshakeError(c.doHandshakeAndWrite(b))
+		c.finishHandshake()
 		writtenDuringHandshake = true
 	})
 
-	if c.handshakeErr != nil {
-		return 0, c.handshakeErr
+	if err = c.getHandshakeError(); err != nil {
+		return 0, err
 	}
 	if writtenDuringHandshake {
 		return len(b), nil
@@ -89,11 +115,16 @@ func (c *EarlyConn) Write(b []byte) (n int, err error) {
 	return c.Conn.Write(b)
 }
 
+// Close closes the connection.
+//
+// It closes the underlying connection first: that is what unblocks a pending
+// request write or response read, so Close returns promptly even when the peer
+// never answers. Closing the handshaked channel afterwards wakes Read without
+// waiting for the goroutine that is still unwinding the failed handshake.
 func (c *EarlyConn) Close() error {
-	c.handshakeOnce.Do(func() {
-		close(c.handshaked) // unblock Read() method
-	})
-	return c.Conn.Close()
+	err := c.Conn.Close()
+	c.finishHandshake()
+	return err
 }
 
 // CloseWrite ends the write direction of the underlying connection. It
@@ -102,11 +133,11 @@ func (c *EarlyConn) Close() error {
 // in a state it can understand.
 func (c *EarlyConn) CloseWrite() error {
 	c.handshakeOnce.Do(func() {
-		c.handshakeErr = c.doHandshakeAndWrite(nil)
-		close(c.handshaked)
+		c.setHandshakeError(c.doHandshakeAndWrite(nil))
+		c.finishHandshake()
 	})
-	if c.handshakeErr != nil {
-		return c.handshakeErr
+	if err := c.getHandshakeError(); err != nil {
+		return err
 	}
 	writeCloser, ok := c.Conn.(interface{ CloseWrite() error })
 	if !ok {
@@ -135,6 +166,27 @@ func (c *EarlyConn) PeerResponse() *model.Response {
 	return c.peerResponse.Load()
 }
 
+func (c *EarlyConn) finishHandshake() {
+	c.handshakeDone.Do(func() {
+		close(c.handshaked)
+	})
+}
+
+func (c *EarlyConn) setHandshakeError(err error) {
+	if err == nil {
+		return
+	}
+	c.errMu.Lock()
+	c.handshakeErr = err
+	c.errMu.Unlock()
+}
+
+func (c *EarlyConn) getHandshakeError() error {
+	c.errMu.Lock()
+	defer c.errMu.Unlock()
+	return c.handshakeErr
+}
+
 func (c *EarlyConn) doHandshakeAndWrite(b []byte) error {
 	var buf bytes.Buffer
 	request := c.request.Load()
@@ -152,8 +204,10 @@ func (c *EarlyConn) doHandshakeAndWrite(b []byte) error {
 		return fmt.Errorf("failed to write socks5 object to the connection: %w", err)
 	}
 
-	// Read the response.
-	c.Conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	// Read the response. The budget starts when the handshake started, not when
+	// the write returned: a write that spent most of the budget must shorten
+	// the response wait instead of extending the handshake.
+	c.Conn.SetReadDeadline(time.Now().Add(earlyConnHandshakeTimeout))
 	defer c.Conn.SetReadDeadline(time.Time{})
 
 	var resp model.Response
