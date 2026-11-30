@@ -46,6 +46,8 @@ func clearBlockCipherCache() {
 		blockCipherCache.Delete(key)
 		return true
 	})
+	cacheEntries.Store(0)
+	cacheLastSweep.Store(0)
 }
 
 // TestBlockCipherCacheBoundedUnderCredentialRotation is the regression test for
@@ -177,25 +179,28 @@ func TestBlockCipherCacheCapacityLimit(t *testing.T) {
 	defer clearBlockCipherCache()
 
 	now := time.Now()
-	const rounds = cacheMaxEntries + cacheSweepEvery + 32
+	const rounds = cacheMaxEntries + cacheTrimBatch + 32
 	for i := 1; i <= rounds; i++ {
 		if _, err := getCachedCiphers(cacheTestCredential(i), now); err != nil {
 			t.Fatalf("getCachedCiphers() failed: %v", err)
 		}
 	}
-	// The miss path sweeps every cacheSweepEvery insertions, so the automatic
-	// bound is the limit plus the entries inserted since that sweep.
-	if got, max := cacheEntryCount(), cacheMaxEntries+cacheSweepEvery-1; got > max {
-		t.Fatalf("cache entries = %d, want <= %d", got, max)
+	// The miss path starts a capacity sweep once the cache is above the bound,
+	// and the sweep trims a batch below it, so the cache is back under the bound
+	// when the insertion burst ends.
+	if got := cacheEntryCount(); got > cacheMaxEntries {
+		t.Fatalf("cache entries = %d, want <= %d", got, cacheMaxEntries)
 	}
 	// The newest credential must survive the capacity eviction.
 	if _, ok := blockCipherCache.Load(cacheTestCredential(rounds)); !ok {
 		t.Fatal("the most recently used credential was evicted")
 	}
-	// One direct sweep trims the remainder down to the hard limit.
+	// A sweep at the same instant removes nothing more: the remaining entries
+	// are young and the cache is under the bound.
+	before := cacheEntryCount()
 	evictBlockCipherCache(now)
-	if got := cacheEntryCount(); got > cacheMaxEntries {
-		t.Fatalf("cache entries after a sweep = %d, want <= %d", got, cacheMaxEntries)
+	if got := cacheEntryCount(); got != before {
+		t.Fatalf("cache entries after a sweep = %d, want %d", got, before)
 	}
 }
 
@@ -210,7 +215,7 @@ func TestBlockCipherCacheWithoutEvictionGrows(t *testing.T) {
 	defer clearBlockCipherCache()
 
 	now := time.Now()
-	const rounds = cacheMaxEntries + cacheSweepEvery + 32
+	const rounds = cacheMaxEntries + cacheTrimBatch + 32
 	for i := 1; i <= rounds; i++ {
 		if _, err := getCachedCiphers(cacheTestCredential(i), now); err != nil {
 			t.Fatalf("getCachedCiphers() failed: %v", err)
