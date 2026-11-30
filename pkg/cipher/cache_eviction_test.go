@@ -1,0 +1,271 @@
+// Copyright (C) 2026  mieru authors
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package cipher
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+)
+
+// The credentials below are synthetic: each one is the SHA-256 of a public
+// label, so no real user secret is used by these tests.
+
+func cacheTestCredential(round int) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "cache-eviction-test-credential-%06d", round))
+	return string(sum[:])
+}
+
+func cacheEntryCount() int {
+	n := 0
+	blockCipherCache.Range(func(key, value any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+func clearBlockCipherCache() {
+	blockCipherCache.Range(func(key, value any) bool {
+		blockCipherCache.Delete(key)
+		return true
+	})
+}
+
+// TestBlockCipherCacheBoundedUnderCredentialRotation is the regression test for
+// the unbounded credential cache: a long lived process that keeps seeing new
+// credentials (rotated server users, changed client passwords) must not retain
+// one entry per credential forever.
+func TestBlockCipherCacheBoundedUnderCredentialRotation(t *testing.T) {
+	clearBlockCipherCache()
+	defer clearBlockCipherCache()
+
+	now := time.Now()
+	const rounds = 1000
+	for i := 1; i <= rounds; i++ {
+		// One minute of process life, and one new credential, per round.
+		now = now.Add(time.Minute)
+		if _, err := getCachedCiphers(cacheTestCredential(i), now); err != nil {
+			t.Fatalf("getCachedCiphers(round %d) failed: %v", i, err)
+		}
+		if i == 1 || i == 10 || i == 100 || i == rounds {
+			if got := cacheEntryCount(); got > rounds {
+				t.Fatalf("round %d: cache entries = %d", i, got)
+			}
+		}
+	}
+
+	if got, max := cacheEntryCount(), int(cacheIdleTimeout/time.Minute)+2; got > max {
+		t.Fatalf("after %d rotated credentials: cache entries = %d, want <= %d", rounds, got, max)
+	}
+
+	// After the idle timeout, even the entries that are still young must be gone
+	// once the process does one more lookup.
+	if _, err := getCachedCiphers(cacheTestCredential(rounds+1), now.Add(cacheIdleTimeout+time.Minute)); err != nil {
+		t.Fatalf("getCachedCiphers() failed: %v", err)
+	}
+	if got := cacheEntryCount(); got != 1 {
+		t.Fatalf("after the idle timeout: cache entries = %d, want 1", got)
+	}
+}
+
+// TestBlockCipherCacheKeepsActiveCredential checks that eviction never removes
+// a credential that is still in use, which is what keeps healthy sessions from
+// paying the key generation cost again.
+func TestBlockCipherCacheKeepsActiveCredential(t *testing.T) {
+	clearBlockCipherCache()
+	defer clearBlockCipherCache()
+
+	now := time.Now()
+	active := cacheTestCredential(1)
+	if _, err := getCachedCiphers(active, now); err != nil {
+		t.Fatalf("getCachedCiphers() failed: %v", err)
+	}
+	for i := 2; i <= 20; i++ {
+		if _, err := getCachedCiphers(cacheTestCredential(i), now); err != nil {
+			t.Fatalf("getCachedCiphers() failed: %v", err)
+		}
+	}
+
+	// The active credential is used again, the others become idle.
+	evictAt := now.Add(cacheIdleTimeout - time.Minute)
+	if _, err := getCachedCiphers(active, evictAt); err != nil {
+		t.Fatalf("getCachedCiphers() failed: %v", err)
+	}
+	evictBlockCipherCache(now.Add(cacheIdleTimeout + time.Second))
+
+	if got := cacheEntryCount(); got != 1 {
+		t.Fatalf("cache entries after eviction = %d, want 1", got)
+	}
+	if _, ok := blockCipherCache.Load(active); !ok {
+		t.Fatal("the active credential was evicted")
+	}
+}
+
+// TestBlockCipherCacheEvictionKeepsCiphersUsable checks that eviction does not
+// disturb a session that already holds a cipher, and that a regenerated entry
+// still interoperates with the previous one.
+func TestBlockCipherCacheEvictionKeepsCiphersUsable(t *testing.T) {
+	clearBlockCipherCache()
+	defer clearBlockCipherCache()
+
+	now := time.Now()
+	credential := cacheTestCredential(1)
+	sender, err := BlockCipherFromPassword([]byte(credential), false)
+	if err != nil {
+		t.Fatalf("BlockCipherFromPassword() failed: %v", err)
+	}
+	decryptor, err := NewStatelessDecryptor([]byte(credential))
+	if err != nil {
+		t.Fatalf("NewStatelessDecryptor() failed: %v", err)
+	}
+
+	plaintext := []byte("eviction must not disturb a live session")
+	ciphertext := make([]byte, sender.NonceSize()+len(plaintext)+sender.Overhead())
+	if err := sender.Encrypt(ciphertext[:0], plaintext); err != nil {
+		t.Fatalf("Encrypt() failed: %v", err)
+	}
+	// The session decrypts once before the eviction, so it holds its cipher list.
+	if _, _, err := decryptor.TryDecrypt(ciphertext, nil); err != nil {
+		t.Fatalf("TryDecrypt() before eviction failed: %v", err)
+	}
+
+	// Evict everything, then decrypt with the cipher the session already holds.
+	evictBlockCipherCache(now.Add(cacheIdleTimeout + time.Minute))
+	if got := cacheEntryCount(); got != 0 {
+		t.Fatalf("cache entries after eviction = %d, want 0", got)
+	}
+	if _, _, err := decryptor.TryDecrypt(ciphertext, nil); err != nil {
+		t.Fatalf("TryDecrypt() after eviction failed: %v", err)
+	}
+
+	// The regenerated entry must still decrypt what the old one encrypted.
+	regenerated, err := BlockCipherFromPassword([]byte(credential), false)
+	if err != nil {
+		t.Fatalf("BlockCipherFromPassword() after eviction failed: %v", err)
+	}
+	ciphertext2 := make([]byte, regenerated.NonceSize()+len(plaintext)+regenerated.Overhead())
+	if err := regenerated.Encrypt(ciphertext2[:0], plaintext); err != nil {
+		t.Fatalf("Encrypt() after eviction failed: %v", err)
+	}
+	if _, _, err := decryptor.TryDecrypt(ciphertext2, nil); err != nil {
+		t.Fatalf("TryDecrypt() of the regenerated cipher failed: %v", err)
+	}
+}
+
+// TestBlockCipherCacheCapacityLimit checks the hard limit that stops a process
+// seeing an unbounded number of distinct credentials from growing without
+// bound, even when every credential is used at the same instant.
+func TestBlockCipherCacheCapacityLimit(t *testing.T) {
+	clearBlockCipherCache()
+	defer clearBlockCipherCache()
+
+	now := time.Now()
+	const rounds = cacheMaxEntries + cacheSweepEvery + 32
+	for i := 1; i <= rounds; i++ {
+		if _, err := getCachedCiphers(cacheTestCredential(i), now); err != nil {
+			t.Fatalf("getCachedCiphers() failed: %v", err)
+		}
+	}
+	// The miss path sweeps every cacheSweepEvery insertions, so the automatic
+	// bound is the limit plus the entries inserted since that sweep.
+	if got, max := cacheEntryCount(), cacheMaxEntries+cacheSweepEvery-1; got > max {
+		t.Fatalf("cache entries = %d, want <= %d", got, max)
+	}
+	// The newest credential must survive the capacity eviction.
+	if _, ok := blockCipherCache.Load(cacheTestCredential(rounds)); !ok {
+		t.Fatal("the most recently used credential was evicted")
+	}
+	// One direct sweep trims the remainder down to the hard limit.
+	evictBlockCipherCache(now)
+	if got := cacheEntryCount(); got > cacheMaxEntries {
+		t.Fatalf("cache entries after a sweep = %d, want <= %d", got, cacheMaxEntries)
+	}
+}
+
+// TestBlockCipherCacheWithoutEvictionGrows is the negative control: it proves
+// that the bound asserted above comes from eviction and not from the workload.
+func TestBlockCipherCacheWithoutEvictionGrows(t *testing.T) {
+	original := blockCipherCacheEvict
+	blockCipherCacheEvict = func(time.Time) {}
+	defer func() { blockCipherCacheEvict = original }()
+
+	clearBlockCipherCache()
+	defer clearBlockCipherCache()
+
+	now := time.Now()
+	const rounds = cacheMaxEntries + cacheSweepEvery + 32
+	for i := 1; i <= rounds; i++ {
+		if _, err := getCachedCiphers(cacheTestCredential(i), now); err != nil {
+			t.Fatalf("getCachedCiphers() failed: %v", err)
+		}
+	}
+	if got := cacheEntryCount(); got != rounds {
+		t.Fatalf("without eviction: cache entries = %d, want %d", got, rounds)
+	}
+}
+
+// TestBlockCipherCacheConcurrentAccess checks that sessions running against a
+// cache that is being swept concurrently still get working ciphers.
+func TestBlockCipherCacheConcurrentAccess(t *testing.T) {
+	clearBlockCipherCache()
+	defer clearBlockCipherCache()
+
+	var wg sync.WaitGroup
+	// One goroutine evicts every entry while the others keep creating and using
+	// ciphers, so deletion races with lookup and regeneration.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			evictBlockCipherCache(time.Now().Add(cacheIdleTimeout * 2))
+			runtime.Gosched()
+		}
+	}()
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 500; i++ {
+				// Goroutine 0 keeps adding new credentials, the others reuse a
+				// shared set so their entries stay hot.
+				round := i % 64
+				if g == 0 {
+					round = i
+				}
+				block, err := BlockCipherFromPassword([]byte(cacheTestCredential(round)), true)
+				if err != nil {
+					t.Errorf("BlockCipherFromPassword() failed: %v", err)
+					return
+				}
+				plaintext := []byte("concurrent cache access")
+				ciphertext := make([]byte, block.NonceSize()+len(plaintext)+block.Overhead())
+				if err := block.Encrypt(ciphertext[:0], plaintext); err != nil {
+					t.Errorf("Encrypt() failed: %v", err)
+					return
+				}
+				if _, err := block.Decrypt(ciphertext); err != nil {
+					t.Errorf("Decrypt() failed: %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
