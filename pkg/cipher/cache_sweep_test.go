@@ -35,7 +35,7 @@ func TestBlockCipherCacheSweepIsExclusive(t *testing.T) {
 	release := make(chan struct{})
 	var enteredOnce sync.Once
 	var running, peak, bodies atomic.Int32
-	blockCipherCacheEvict = func(time.Time) {
+	blockCipherCacheEvict = func(time.Time) bool {
 		bodies.Add(1)
 		current := running.Add(1)
 		for {
@@ -47,6 +47,7 @@ func TestBlockCipherCacheSweepIsExclusive(t *testing.T) {
 		enteredOnce.Do(func() { close(entered) })
 		<-release
 		running.Add(-1)
+		return false
 	}
 	defer func() { blockCipherCacheEvict = original }()
 

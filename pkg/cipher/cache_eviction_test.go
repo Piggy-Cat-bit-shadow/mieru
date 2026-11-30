@@ -48,6 +48,7 @@ func clearBlockCipherCache() {
 	})
 	cacheEntries.Store(0)
 	cacheLastSweep.Store(0)
+	cacheSweepPending.Store(false)
 }
 
 // TestBlockCipherCacheBoundedUnderCredentialRotation is the regression test for
@@ -211,7 +212,7 @@ func TestBlockCipherCacheCapacityLimit(t *testing.T) {
 // cache down to the budget, admission keeps it under the ceiling.
 func TestBlockCipherCacheWithoutEvictionGrows(t *testing.T) {
 	original := blockCipherCacheEvict
-	blockCipherCacheEvict = func(time.Time) {}
+	blockCipherCacheEvict = func(time.Time) bool { return false }
 	defer func() { blockCipherCacheEvict = original }()
 
 	clearBlockCipherCache()

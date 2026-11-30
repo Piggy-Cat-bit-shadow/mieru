@@ -32,7 +32,8 @@ import (
 //	cacheRetentionBudget   32,768 entries   capacity sweeps trim toward this
 //	cacheOverflowAllowance  4,096 entries   slack that keeps the +1 case from cascading
 //	cacheEntriesCeiling    36,864 entries   HARD admission bound (budget + allowance)
-//	cacheTrimBatch          2,048 entries   most one sweep may remove
+//	cacheDeleteBudget       2,048 entries   most one sweep deletes (expired + trim)
+//	cacheTrimBatch          2,048 entries   the part of that budget a capacity trim uses
 //
 // 32,769 simultaneous credentials must be served with ZERO misses per round: the old trigger at
 // exactly 32,768 removed the entries the next cycle was about to use, so a one-key overflow turned
@@ -130,15 +131,32 @@ func TestBlockCipherCacheBurstIsAdmissionBoundedAndTrimmedInOneBatch(t *testing.
 	t.Logf("MEASURED single trim: %d -> %d entries (removed %d, cap %d) in %v; watermark=%d (budget=%d)",
 		before, after, removed, cacheTrimBatch, elapsed, after, cacheRetentionBudget)
 
-	// The idle fallback is lookup-triggered too: after cacheIdleTimeout, one sweep drops the
-	// entries that became unusable. With NO lookups the map retains them; that is the stated
-	// lifecycle contract, not an accident.
+	// The idle fallback is lookup-triggered too: after cacheIdleTimeout, the
+	// successive lookups reclaim the entries that became unusable in
+	// cacheDeleteBudget-sized batches. With NO lookups the map retains them; that
+	// is the stated lifecycle contract, not an accident.
 	idle := base.Add(cacheIdleTimeout + time.Second)
-	evictBlockCipherCache(idle)
-	if got := cacheEntryCount(); got != 0 {
-		t.Fatalf("idle sweep at %v left %d unusable entries", idle.Sub(base), got)
+	remaining := cacheEntryCount()
+	sweeps := 0
+	maxRemoved := 0
+	for remaining > 0 {
+		before := remaining
+		evictBlockCipherCache(idle)
+		remaining = cacheEntryCount()
+		removed := before - remaining
+		if removed > cacheDeleteBudget {
+			t.Fatalf("one idle sweep removed %d entries, want at most %d", removed, cacheDeleteBudget)
+		}
+		if removed > maxRemoved {
+			maxRemoved = removed
+		}
+		sweeps++
+		if sweeps > cacheEntriesCeiling/cacheDeleteBudget+2 {
+			t.Fatalf("idle reclaim did not converge: %d entries left after %d sweeps", remaining, sweeps)
+		}
 	}
-	t.Logf("MEASURED idle fallback: one sweep at +%v released all retained entries", cacheIdleTimeout+time.Second)
+	t.Logf("MEASURED idle fallback: %d sweeps at +%v, max %d deletions per sweep (cap %d), released all retained entries",
+		sweeps, cacheIdleTimeout+time.Second, maxRemoved, cacheDeleteBudget)
 }
 
 // TestBlockCipherCacheConcurrentBurstStaysUnderTheCeiling runs the same ceiling against eight
