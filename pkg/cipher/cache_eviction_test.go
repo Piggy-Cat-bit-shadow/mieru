@@ -171,32 +171,33 @@ func TestBlockCipherCacheEvictionKeepsCiphersUsable(t *testing.T) {
 	}
 }
 
-// TestBlockCipherCacheCapacityLimit checks the hard limit that stops a process
-// seeing an unbounded number of distinct credentials from growing without
-// bound, even when every credential is used at the same instant.
+// TestBlockCipherCacheCapacityLimit checks the hard admission ceiling that stops a process seeing
+// an unbounded number of distinct credentials from growing without bound, even when every
+// credential is used at the same instant. It also checks the per-sweep trim cap: the sweep may only
+// move the cache toward the retention budget in cacheTrimBatch-sized steps.
 func TestBlockCipherCacheCapacityLimit(t *testing.T) {
 	clearBlockCipherCache()
 	defer clearBlockCipherCache()
 
 	now := time.Now()
-	const rounds = cacheMaxEntries + cacheTrimBatch + 32
+	const rounds = cacheEntriesCeiling + cacheTrimBatch + 32
 	for i := 1; i <= rounds; i++ {
 		if _, err := getCachedCiphers(cacheTestCredential(i), now); err != nil {
 			t.Fatalf("getCachedCiphers() failed: %v", err)
 		}
 	}
-	// The miss path starts a capacity sweep once the cache is above the bound,
-	// and the sweep trims a batch below it, so the cache is back under the bound
-	// when the insertion burst ends.
-	if got := cacheEntryCount(); got > cacheMaxEntries {
-		t.Fatalf("cache entries = %d, want <= %d", got, cacheMaxEntries)
+	// The publication lock refuses a new key at the ceiling, so the burst can never hold more
+	// than cacheEntriesCeiling entries no matter how many credentials it touches.
+	if got := cacheEntryCount(); got > cacheEntriesCeiling {
+		t.Fatalf("cache entries = %d, want <= %d", got, cacheEntriesCeiling)
 	}
-	// The newest credential must survive the capacity eviction.
+	// The newest credential must survive the capacity eviction: a capacity sweep removes the oldest
+	// observed values, and the burst's tail was admitted after the last batch was trimmed.
 	if _, ok := blockCipherCache.Load(cacheTestCredential(rounds)); !ok {
 		t.Fatal("the most recently used credential was evicted")
 	}
-	// A sweep at the same instant removes nothing more: the remaining entries
-	// are young and the cache is under the bound.
+	// A sweep at the same instant removes nothing more: the remaining entries are young and the
+	// cache is under the ceiling.
 	before := cacheEntryCount()
 	evictBlockCipherCache(now)
 	if got := cacheEntryCount(); got != before {
@@ -204,8 +205,10 @@ func TestBlockCipherCacheCapacityLimit(t *testing.T) {
 	}
 }
 
-// TestBlockCipherCacheWithoutEvictionGrows is the negative control: it proves
-// that the bound asserted above comes from eviction and not from the workload.
+// TestBlockCipherCacheWithoutEvictionGrows is the negative control for the RETENTION budget: with
+// the sweep body disabled nothing ever trims toward cacheRetentionBudget, and the cache grows to
+// the hard admission ceiling and stops there. The two bounds are independent: eviction brings the
+// cache down to the budget, admission keeps it under the ceiling.
 func TestBlockCipherCacheWithoutEvictionGrows(t *testing.T) {
 	original := blockCipherCacheEvict
 	blockCipherCacheEvict = func(time.Time) {}
@@ -215,14 +218,18 @@ func TestBlockCipherCacheWithoutEvictionGrows(t *testing.T) {
 	defer clearBlockCipherCache()
 
 	now := time.Now()
-	const rounds = cacheMaxEntries + cacheTrimBatch + 32
+	const rounds = cacheEntriesCeiling + cacheTrimBatch + 32
 	for i := 1; i <= rounds; i++ {
 		if _, err := getCachedCiphers(cacheTestCredential(i), now); err != nil {
 			t.Fatalf("getCachedCiphers() failed: %v", err)
 		}
 	}
-	if got := cacheEntryCount(); got != rounds {
-		t.Fatalf("without eviction: cache entries = %d, want %d", got, rounds)
+	if got := cacheEntryCount(); got != cacheEntriesCeiling {
+		t.Fatalf("without eviction: cache entries = %d, want the admission ceiling %d (from %d credentials)",
+			got, cacheEntriesCeiling, rounds)
+	}
+	if got := cacheEntries.Load(); got != int64(cacheEntryCount()) {
+		t.Fatalf("cache entry counter = %d, want %d", got, cacheEntryCount())
 	}
 }
 

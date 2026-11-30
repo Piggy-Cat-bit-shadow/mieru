@@ -125,8 +125,8 @@ func TestBlockCipherCacheCyclicScanHasNoMisses(t *testing.T) {
 						100*float64(misses)/float64(size), cacheEntryCount())
 				}
 			}
-			if entries := cacheEntryCount(); entries > cacheMaxEntries {
-				t.Fatalf("after two rounds: cache entries = %d, want <= %d", entries, cacheMaxEntries)
+			if entries := cacheEntryCount(); entries > cacheEntriesCeiling {
+				t.Fatalf("after two rounds: cache entries = %d, want <= %d", entries, cacheEntriesCeiling)
 			}
 		})
 	}
@@ -170,8 +170,8 @@ func TestBlockCipherCacheHotAndColdMix(t *testing.T) {
 			}
 		}
 	}
-	if entries := cacheEntryCount(); entries > cacheMaxEntries {
-		t.Fatalf("cache entries = %d, want <= %d", entries, cacheMaxEntries)
+	if entries := cacheEntryCount(); entries > cacheEntriesCeiling {
+		t.Fatalf("cache entries = %d, want <= %d", entries, cacheEntriesCeiling)
 	}
 }
 
@@ -202,7 +202,7 @@ func TestBlockCipherCacheHandshakeLatency(t *testing.T) {
 	defer clearBlockCipherCache()
 
 	const passes = 2
-	sizes := []int{8192, 16384}
+	sizes := []int{8192, 16384, 32769}
 	for _, size := range sizes {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			clearBlockCipherCache()
@@ -262,8 +262,8 @@ func TestBlockCipherCacheHandshakeLatency(t *testing.T) {
 					t.Fatalf("size %d pass %d: %d misses, want 0", size, pass, misses)
 				}
 			}
-			if entries := cacheEntryCount(); entries > cacheMaxEntries {
-				t.Fatalf("cache entries = %d, want <= %d", entries, cacheMaxEntries)
+			if entries := cacheEntryCount(); entries > cacheEntriesCeiling {
+				t.Fatalf("cache entries = %d, want <= %d", entries, cacheEntriesCeiling)
 			}
 		})
 	}
@@ -293,7 +293,7 @@ func TestBlockCipherCacheEpochSwitch(t *testing.T) {
 	if misses := cacheCycleRound(t, size, 1, base); misses != 0 {
 		t.Fatalf("second round after the epoch switch: %d misses, want 0", misses)
 	}
-	if entries := cacheEntryCount(); entries > cacheMaxEntries {
-		t.Fatalf("cache entries = %d, want <= %d", entries, cacheMaxEntries)
+	if entries := cacheEntryCount(); entries > cacheEntriesCeiling {
+		t.Fatalf("cache entries = %d, want <= %d", entries, cacheEntriesCeiling)
 	}
 }

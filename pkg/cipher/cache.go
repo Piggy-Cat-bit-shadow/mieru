@@ -29,20 +29,40 @@ const (
 	cacheValidInterval    = KeyRefreshInterval / 4
 	cacheValidMaxJitterMs = 5000
 
-	// cacheMaxEntries is the hard bound on the number of credentials whose
-	// cipher list is kept in memory. One entry is roughly 750 bytes, so the
-	// bound is about 24 MiB of cipher objects in the pathological case.
+	// cacheRetentionBudget is the map retention TARGET: the number of credentials
+	// a capacity sweep trims down to. One entry is roughly 750 bytes of cipher
+	// objects, so the budget is about 24 MiB in the pathological case.
 	//
-	// The bound is a memory safety valve, not a working set target. The working
-	// set is decided by the deployment: every simultaneously valid server
-	// credential is in it. A capacity sweep therefore only runs when the cache
-	// is already above the bound, so a deployment that fits keeps every entry
-	// and never pays to regenerate one.
-	cacheMaxEntries = 32768
-	// cacheTrimBatch is how many entries one capacity sweep removes. The sweep
-	// trims down to cacheMaxEntries-cacheTrimBatch, so the next trim is at
-	// least cacheTrimBatch insertions away even while the cache is
-	// continuously over the bound.
+	// It is a retention target, not a trigger: a working set that fits in the
+	// budget is kept in full, and the deployment decides the working set (every
+	// simultaneously valid server credential is in it).
+	cacheRetentionBudget = 32768
+	// cacheOverflowAllowance is the slack above the retention budget that absorbs
+	// the "one key more" case and a burst between two sweeps. The C2 boundary
+	// probe showed why it is needed: at exactly cacheRetentionBudget+1 entries a
+	// sweep that trims the OLDEST entries removes the ones the next scan round is
+	// about to use, so every round pays a full cascade of misses (32,769 misses
+	// per round, 100%). With the allowance, 32,769 simultaneous credentials stay
+	// resident and are served from the cache.
+	//
+	// 4,096 entries is two trim batches, about 3 MiB of cipher objects: large
+	// enough for a burst and for the +1 case, small enough that the extra resident
+	// memory stays a bounded diagnostic cost.
+	cacheOverflowAllowance = 4096
+	// cacheEntriesCeiling is the HARD admission ceiling: the most entries the map
+	// may hold. No entry is published above it: publishCachedCiphers takes the
+	// single publication lock and refuses a new key at the ceiling, so the bound
+	// is exact rather than "approximately the trigger plus whatever raced with
+	// the sweep". Replacing an existing key is always allowed. Overshoot is
+	// therefore ZERO by construction; the value a concurrency test can observe is
+	// the ceiling itself.
+	cacheEntriesCeiling = cacheRetentionBudget + cacheOverflowAllowance
+	// cacheTrimBatch is the maximum number of entries ONE capacity sweep removes.
+	// It is a cost cap, not a threshold: a lookup that starts a sweep does at most
+	// this many deletions, so a burst cannot turn one lookup into a 6,144-entry
+	// full-table trim. A cache that is still over the ceiling after a batch is
+	// trimmed again by the next lookup; with no lookups at all, reclamation is
+	// lookup-triggered and the map retains its entries (see maybeEvict).
 	cacheTrimBatch = 2048
 	// cacheIdleTimeout is how long an entry is kept after it was generated. A
 	// cached entry is already expired after cacheValidInterval (a quarter of
@@ -58,20 +78,36 @@ type cachedCiphers struct {
 	cipherList []*aeadBlockCipher
 	createTime time.Time
 	epoch      int64
-	// seq is the insertion order. A sweep snapshots cacheSeq when it starts and
-	// never removes an entry with a higher sequence number, so an entry that is
-	// newer than the scan cannot be removed by it.
-	seq uint64
+	// startSeq is the order in which this lookup CLAIMED its key material, taken
+	// before the (expensive) derivation. It is the generation order of the entry:
+	// a delayed publication may not replace an entry that a newer lookup already
+	// published, because that newer lookup observed a later clock instant. The
+	// comparison is (epoch, startSeq); see newerCacheGeneration.
+	startSeq uint64
+	// published is the order in which the entry was actually INSTALLED in the map.
+	// It is assigned after the map insert, so a scan's snapshot of cacheSeq
+	// excludes every store that was still in flight when the scan began: a store
+	// whose sequence number is at least the snapshot value must have been
+	// published after the snapshot was taken. Zero means "publication in
+	// progress" and is never eligible for removal. See scanBlockCipherCache.
+	published atomic.Uint64
 }
 
 var (
 	blockCipherCache = sync.Map{}
 
-	// cacheSeq orders cache entries. It is never reset.
+	// publishLock serialises the publication decision: the "is this a new key",
+	// "is the ceiling reached" and "does this generation win" checks and the map
+	// write itself are one critical section. Derivation stays outside it, so the
+	// lock is held for a map operation, not for PBKDF2.
+	publishLock sync.Mutex
+
+	// cacheSeq orders cache claims and publications. It is never reset.
 	cacheSeq atomic.Uint64
-	// cacheEntries is the approximate number of entries in blockCipherCache.
-	// It is maintained on the store and on a successful compare-and-delete, and
-	// is only used to decide whether a capacity sweep is due.
+	// cacheEntries is the exact number of entries in blockCipherCache. It is
+	// reserved before a new entry is published and decremented only after a
+	// successful compare-and-delete, so the map never holds more entries than
+	// this counter says.
 	cacheEntries atomic.Int64
 	// cacheLastSweep is the Unix time in nanoseconds of the last sweep.
 	cacheLastSweep atomic.Int64
@@ -83,6 +119,17 @@ var (
 	// blockCipherCacheEvict is replaceable in tests to demonstrate the cache
 	// behavior without eviction.
 	blockCipherCacheEvict = evictBlockCipherCache
+
+	// cacheBeforePublish, when set, runs after an entry was built and before it
+	// is installed. It is a test seam for the delayed-publication latch: an old
+	// epoch that pauses here must not overwrite a value a newer epoch published
+	// in the meantime. Nil in production.
+	cacheBeforePublish func(*cachedCiphers)
+	// cacheAfterScanSeq, when set, runs after a scan captured its publication
+	// snapshot and before it ranges the map. It is a test seam for the
+	// publication-snapshot latch: a store that began publishing after the
+	// snapshot must not be removed by that scan. Nil in production.
+	cacheAfterScanSeq func()
 )
 
 var errUnableToDecrypt = errors.New("unable to decrypt from supplied cipher blocks")
@@ -107,6 +154,74 @@ func getBlockCipherList(password string, stateless bool) ([]*aeadBlockCipher, er
 	return blocks, nil
 }
 
+// publishCachedCiphers installs entry for password and returns whether the map gained a new key.
+//
+// # Why the decision and the write share one lock
+//
+// The capacity ceiling is only a bound if "count < ceiling" and the insert cannot interleave.
+// Each publisher derives its ciphers outside the lock (PBKDF2 dominates), then takes publishLock
+// for the map operation:
+//
+//   - an existing key is replaced in place, which changes no count; the replacement is accepted
+//     only if entry is a NEWER generation (see newerCacheGeneration);
+//   - a new key is refused at the ceiling, which makes cacheEntriesCeiling a hard bound on the
+//     map instead of a trigger that a concurrent burst can overshoot by an arbitrary amount;
+//   - cacheEntries is incremented BEFORE the entry becomes visible and decremented only after a
+//     successful delete, so the counter is never below the map size.
+//
+// # Why a deletion racing a replacement is handled by re-observing
+//
+// The sweep does not take publishLock (it must not block lookups behind a full scan). A sweep can
+// therefore delete the value observed by the Load below between the Load and the compare-and-swap.
+// The CAS fails, the loop re-observes, and an absent key takes the new-key path, so the count
+// stays exact. A sweep can never delete the entry this call just installed: its published
+// sequence is still zero until the install completes, and scans never remove in-flight values.
+func publishCachedCiphers(password string, entry *cachedCiphers) (added bool) {
+	publishLock.Lock()
+	defer publishLock.Unlock()
+	for {
+		current, loaded := blockCipherCache.Load(password)
+		if !loaded {
+			if cacheEntries.Load() >= cacheEntriesCeiling {
+				return false
+			}
+			cacheEntries.Add(1)
+			if _, loaded = blockCipherCache.LoadOrStore(password, entry); loaded {
+				// Only another publisher could have installed it, and publishers are serialised,
+				// so this is unreachable; releasing the reservation keeps the counter exact.
+				cacheEntries.Add(-1)
+				continue
+			}
+			entry.published.Store(cacheSeq.Add(1))
+			return true
+		}
+		currentEntry := current.(*cachedCiphers)
+		if !newerCacheGeneration(entry, currentEntry) {
+			return false
+		}
+		if blockCipherCache.CompareAndSwap(password, current, entry) {
+			entry.published.Store(cacheSeq.Add(1))
+			return false
+		}
+	}
+}
+
+// newerCacheGeneration reports whether candidate may replace current.
+//
+// The generation is (key epoch, claim order). A delayed older-epoch publication must never
+// overwrite the template the current epoch is using: the C2 latch had an old-epoch call pause
+// before its publication, a new-epoch call publish, and the old call then overwrite it with an
+// unconditional Swap. The next current-epoch lookup found an entry from the previous epoch and
+// derived again. Within one epoch the cipher list is a pure function of the password and the
+// epoch (saltFromTime only reads the rounded epoch), so the claim order settles which fresher
+// createTime to keep rather than which keys are correct.
+func newerCacheGeneration(candidate *cachedCiphers, current *cachedCiphers) bool {
+	if candidate.epoch != current.epoch {
+		return candidate.epoch > current.epoch
+	}
+	return candidate.startSeq > current.startSeq
+}
+
 func getCachedCiphers(password string, now time.Time) (*cachedCiphers, error) {
 	// Try to find []BlockCipher from cache.
 	if c, ok := blockCipherCache.Load(password); ok {
@@ -125,35 +240,47 @@ func getCachedCiphers(password string, now time.Time) (*cachedCiphers, error) {
 		return nil, fmt.Errorf("newBlockCipherList() failed: %v", err)
 	}
 
-	// Insert to cache. Swap, not Store, so a replaced entry keeps the entry
-	// count exact: the key either existed before this call or it did not.
+	// Insert to cache. The generation is claimed BEFORE the derivation above (startSeq), and the
+	// publication order (published) is assigned only after the map install, which is what makes
+	// the sweep snapshot a publication snapshot rather than a claim snapshot.
 	entry := &cachedCiphers{
 		cipherList: blockCiphers,
 		createTime: now,
 		epoch:      cipherKeyEpoch(now),
-		seq:        cacheSeq.Add(1),
+		startSeq:   cacheSeq.Add(1),
 	}
-	if _, loaded := blockCipherCache.Swap(password, entry); !loaded {
-		cacheEntries.Add(1)
+	if cacheBeforePublish != nil {
+		cacheBeforePublish(entry)
 	}
+	publishCachedCiphers(password, entry)
 	maybeEvictBlockCipherCache(now)
 	return entry, nil
 }
 
-// maybeEvictBlockCipherCache starts a sweep when one is due. A sweep is due
-// when the cache is above cacheMaxEntries, which bounds the resident cipher
-// objects, or when cacheSweepInterval passed since the last sweep, which lets
-// an otherwise idle cache drop the entries it will not use again.
+// maybeEvictBlockCipherCache starts a sweep when one is due. A sweep is due when the cache is AT
+// the admission ceiling, which is the only way the map can reach its bound, or when
+// cacheSweepInterval passed since the last sweep, which lets an otherwise idle cache drop the
+// entries it will not use again.
 //
-// At most one sweep runs at a time. A caller that finds the sweep lock taken
-// skips the sweep instead of waiting for it, so a lookup is never blocked
-// behind a sweep; the running sweep re-reads the state under the lock, and if
-// it finishes between the caller's check and the lock attempt the state is
-// re-checked before sweeping again.
+// # The lifecycle contract, stated
+//
+// Reclamation is LOOKUP-TRIGGERED: there is no background goroutine, so a process that stops
+// looking credentials up retains at most cacheEntriesCeiling entries until its next lookup (or
+// until the process exits). That is the deliberate trade: a timer or a sweeper goroutine would
+// wake an idle packet tunnel forever to reclaim work that the next handshake will need anyway.
+// After traffic resumes, the first lookup that finds a sweep due trims one cacheTrimBatch and
+// every further lookup trims another until the cache is back under the ceiling; after
+// cacheIdleTimeout, one lookup drops everything that became unusable. The retention target is
+// cacheRetentionBudget; the hard ceiling is cacheEntriesCeiling.
+//
+// At most one sweep runs at a time. A caller that finds the sweep lock taken skips the sweep
+// instead of waiting for it, so a lookup is never blocked behind a sweep; the running sweep
+// re-reads the state under the lock, and if it finishes between the caller's check and the lock
+// attempt the state is re-checked before sweeping again.
 func maybeEvictBlockCipherCache(now time.Time) {
 	nowNano := now.UnixNano()
 	due := func() bool {
-		return cacheEntries.Load() > cacheMaxEntries || nowNano-cacheLastSweep.Load() >= int64(cacheSweepInterval)
+		return cacheEntries.Load() >= cacheEntriesCeiling || nowNano-cacheLastSweep.Load() >= int64(cacheSweepInterval)
 	}
 	if !due() {
 		return
@@ -186,16 +313,32 @@ type cacheSweepScan struct {
 	entries  []cacheEntryRef
 }
 
-// scanBlockCipherCache observes the cache. It never removes an entry that was
-// inserted after it started, and it never removes an entry that was replaced
-// after it observed it: the removal pass compares the stored value with the
-// observed one.
+// scanBlockCipherCache observes the cache. It never removes an entry that was published after it
+// started, and it never removes an entry that was replaced after it observed it: the removal pass
+// compares the stored value with the observed one.
+//
+// # The snapshot is a PUBLICATION snapshot, not a claim snapshot
+//
+// published is assigned after the map install. If entry.published is zero, the install is still in
+// flight and the entry is skipped. If it is greater than the snapshot value, its publication must
+// have happened after the snapshot was taken: the sequence number is handed out by the atomic Add
+// that follows the install, so an Add that linearises after the snapshot Load returns a larger
+// value. An entry that CLAIMED its sequence before the snapshot (startSeq) but was not installed
+// yet is therefore excluded, which is exactly what the C2 latch caught: the old code filtered on
+// the claim and removed an entry published after the scan began.
 func scanBlockCipherCache(now time.Time, capacity bool) cacheSweepScan {
 	scanSeq := cacheSeq.Load()
+	if cacheAfterScanSeq != nil {
+		cacheAfterScanSeq()
+	}
 	scan := cacheSweepScan{scanTime: now.UnixNano(), capacity: capacity}
 	blockCipherCache.Range(func(key, value any) bool {
 		entry, ok := value.(*cachedCiphers)
-		if !ok || entry.seq > scanSeq {
+		if !ok {
+			return true
+		}
+		published := entry.published.Load()
+		if published == 0 || published > scanSeq {
 			return true
 		}
 		scan.entries = append(scan.entries, cacheEntryRef{
@@ -208,10 +351,15 @@ func scanBlockCipherCache(now time.Time, capacity bool) cacheSweepScan {
 	return scan
 }
 
-// remove deletes the entries the scan observed that are idle, and, when a
-// capacity trim was due, the oldest remaining entries above the trim target.
-// Every deletion is conditional on the stored value still being the observed
-// one, so an entry stored by a concurrent lookup is never removed.
+// remove deletes the entries the scan observed that are idle and, when a capacity trim was due, at
+// most cacheTrimBatch of the oldest remaining entries above the retention budget. Every deletion
+// is conditional on the stored value still being the observed one, so an entry stored by a
+// concurrent lookup is never removed.
+//
+// The per-sweep cap is what bounds the cost of one lookup: the C2 overshoot probe held the sweep
+// lock, injected 4,096 entries, and the first lookup afterwards deleted 6,144 of them in one pass.
+// Here the same lookup deletes at most cacheTrimBatch entries, and the next lookups continue in
+// batches until the cache is back at the budget or the ceiling stops admitting new keys.
 func (scan cacheSweepScan) remove() (removed int) {
 	if len(scan.entries) == 0 {
 		return 0
@@ -227,20 +375,23 @@ func (scan cacheSweepScan) remove() (removed int) {
 		}
 		live = append(live, ref)
 	}
-	if !scan.capacity || len(live) <= cacheMaxEntries {
+	if !scan.capacity {
 		return removed
+	}
+	delta := len(live) - cacheRetentionBudget
+	if delta <= 0 {
+		return removed
+	}
+	if delta > cacheTrimBatch {
+		delta = cacheTrimBatch
 	}
 	sort.Slice(live, func(i, j int) bool {
 		if live[i].created != live[j].created {
 			return live[i].created < live[j].created
 		}
-		return live[i].entry.seq < live[j].entry.seq
+		return live[i].entry.startSeq < live[j].entry.startSeq
 	})
-	target := cacheMaxEntries - cacheTrimBatch
-	if target < 0 {
-		target = 0
-	}
-	for _, ref := range live[:len(live)-target] {
+	for _, ref := range live[:delta] {
 		if blockCipherCache.CompareAndDelete(ref.key, ref.entry) {
 			cacheEntries.Add(-1)
 			removed++
@@ -249,34 +400,36 @@ func (scan cacheSweepScan) remove() (removed int) {
 	return removed
 }
 
-// evictBlockCipherCache performs one sweep: it removes the entries that are
-// idle and, when the cache is above cacheMaxEntries, trims the oldest entries
-// down to cacheMaxEntries-cacheTrimBatch.
+// evictBlockCipherCache performs one sweep: it removes the entries that are idle and, when the
+// cache is at the admission ceiling, trims up to cacheTrimBatch of the oldest entries toward the
+// retention budget.
 //
-// Why removing a cache entry can never break a live session: the value is
-// immutable after publication (cipherList, createTime, epoch and seq are never
-// mutated), a caller that already holds it keeps it through its own reference
-// (StatelessDecryptor pins it in an atomic pointer, and BlockCipherFromPassword
-// clones a template before returning), and the cipher list is a pure function
-// of the password and the key epoch. Removing the sync.Map mapping only drops
-// the map's reference: the object it held is still reachable from every caller
-// that is using it, and a later lookup regenerates byte-identical keys for the
-// same epoch. sync.Map never exposes a partially removed value either, because
-// a concurrent Swap publishes the replacement atomically and the removal pass
-// only deletes the exact observed pointer.
+// Why removing a cache entry can never break a live session: the value is immutable after
+// publication (cipherList, createTime, epoch and startSeq are never mutated), a caller that
+// already holds it keeps it through its own reference (StatelessDecryptor pins it in an atomic
+// pointer, and BlockCipherFromPassword clones a template before returning), and the cipher list
+// is a pure function of the password and the key epoch. Removing the sync.Map mapping only drops
+// the map's reference: the object it held is still reachable from every caller that is using it,
+// and a later lookup regenerates byte-identical keys for the same epoch. sync.Map never exposes
+// a partially removed value either, because a concurrent store publishes the replacement
+// atomically and the removal pass only deletes the exact observed pointer.
 func evictBlockCipherCache(now time.Time) {
-	if cacheEntries.Load() > cacheMaxEntries {
+	if cacheEntries.Load() >= cacheEntriesCeiling {
 		scanBlockCipherCache(now, true).remove()
 		return
 	}
 	// Idle only: no capacity decision is needed, so the entries are deleted in
 	// one pass instead of being materialized first. A sweep therefore allocates
-	// nothing when the cache is under its bound.
+	// nothing when the cache is under its ceiling.
 	scanSeq := cacheSeq.Load()
 	scanTime := now.UnixNano()
 	blockCipherCache.Range(func(key, value any) bool {
 		entry, ok := value.(*cachedCiphers)
-		if !ok || entry.seq > scanSeq {
+		if !ok {
+			return true
+		}
+		published := entry.published.Load()
+		if published == 0 || published > scanSeq {
 			return true
 		}
 		if scanTime-entry.createTime.UnixNano() > int64(cacheIdleTimeout) {
