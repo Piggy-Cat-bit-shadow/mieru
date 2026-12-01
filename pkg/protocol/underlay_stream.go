@@ -497,11 +497,29 @@ func (t *StreamUnderlay) readOneSegment() (*segment, error) {
 	return t.readOneSegmentContext(context.Background())
 }
 
+// armReadTimeout arms the segment read deadline, then undoes the arm if the underlay is already
+// closing.
+//
+// Close sets the deadline to "now" twice: once to unblock a pending read, and once after the
+// sessions are closed. Neither is enough on its own. The loop can pass its done check, be
+// preempted, and arm a fresh readOneSegmentTimeout AFTER the second wake-up, which is how a
+// closed underlay kept its socket for another 60-120 s. The re-check below runs after the
+// deadline is armed, so a close that closed done at any point before it is observed here and
+// the long deadline is undone instead of parking the reader.
+func (t *StreamUnderlay) armReadTimeout() {
+	common.SetReadTimeout(t.conn, readOneSegmentTimeout)
+	select {
+	case <-t.done:
+		t.conn.SetDeadline(time.Now())
+	default:
+	}
+}
+
 func (t *StreamUnderlay) readOneSegmentContext(ctx context.Context) (*segment, error) {
 	var firstRead bool
 	var err error
 
-	common.SetReadTimeout(t.conn, readOneSegmentTimeout)
+	t.armReadTimeout()
 	defer common.SetReadTimeout(t.conn, 0)
 
 	// Read encrypted metadata.
@@ -515,6 +533,11 @@ func (t *StreamUnderlay) readOneSegmentContext(ctx context.Context) (*segment, e
 	if n, err := io.ReadFull(t.conn, encryptedMeta); err != nil {
 		if stderror.IsTimeout(err) && n == 0 && !errors.Is(err, net.ErrClosed) {
 			// Retry read deadlines, but don't retry when underlay is closed.
+			select {
+			case <-t.done:
+				return nil, net.ErrClosed
+			default:
+			}
 			return nil, nil
 		}
 		err = fmt.Errorf("metadata: read %d bytes from StreamUnderlay failed: %w", readLen, err)
@@ -601,7 +624,7 @@ func (t *StreamUnderlay) readOneSegmentContext(ctx context.Context) (*segment, e
 			// Waiting can outlive the read deadline that was armed before the
 			// metadata read. Re-arm it so a legitimately parked payload is
 			// still readable after the application frees quota.
-			common.SetReadTimeout(t.conn, readOneSegmentTimeout)
+			t.armReadTimeout()
 		}
 		seg, err = t.readSessionSegment(ss)
 	} else if isDataAckProtocol(protocolType(p)) {
@@ -615,7 +638,7 @@ func (t *StreamUnderlay) readOneSegmentContext(ctx context.Context) (*segment, e
 			return nil, err
 		}
 		if waited {
-			common.SetReadTimeout(t.conn, readOneSegmentTimeout)
+			t.armReadTimeout()
 		}
 		seg, err = t.readDataAckSegment(das)
 	} else {
