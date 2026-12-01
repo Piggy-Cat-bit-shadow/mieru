@@ -410,6 +410,18 @@ const (
 // exhausted. It holds no lock while waiting and creates no timer or goroutine.
 // It is woken by Read consumption, by Close, by context cancellation and by
 // the owning underlay closing.
+// receiveQuotaWaiters counts the readers currently parked in the receive-quota admission.
+//
+// It exists so a test can observe the wait itself - that a reader really is parked, and that Close
+// releases it - instead of inferring both from the peer's write progress, which is a different
+// signal that a fast connection can satisfy for unrelated reasons.
+var receiveQuotaWaiters atomic.Int64
+
+// ReceiveQuotaWaiters returns how many readers are parked in the receive-quota admission now.
+func ReceiveQuotaWaiters() int64 {
+	return receiveQuotaWaiters.Load()
+}
+
 func (s *Session) waitReceivePayload(ctx context.Context, abort <-chan struct{}, n int64) receiveAdmission {
 	if n <= 0 {
 		return receiveAdmitted
@@ -418,15 +430,25 @@ func (s *Session) waitReceivePayload(ctx context.Context, abort <-chan struct{},
 		if s.tryReserveReceivePayload(n) {
 			return receiveAdmitted
 		}
+		receiveQuotaWaiters.Add(1)
+		var (
+			spaceAvailable bool
+			admission      receiveAdmission
+		)
 		select {
 		case <-s.recvQuotaSpace:
 			// A reader consumed payload or the quota changed.
+			spaceAvailable = true
 		case <-s.closedChan:
-			return receiveSessionClosed
+			admission = receiveSessionClosed
 		case <-abort:
-			return receiveUnderlayAborted
+			admission = receiveUnderlayAborted
 		case <-ctx.Done():
-			return receiveUnderlayAborted
+			admission = receiveUnderlayAborted
+		}
+		receiveQuotaWaiters.Add(-1)
+		if !spaceAvailable {
+			return admission
 		}
 	}
 }
