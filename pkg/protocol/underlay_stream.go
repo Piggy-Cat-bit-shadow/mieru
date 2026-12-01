@@ -152,6 +152,13 @@ func (t *StreamUnderlay) Close() error {
 	// Unblock any pending I/O before closing sessions.
 	t.conn.SetDeadline(time.Now())
 	t.baseUnderlay.Close()
+	// The reader can rearm a full readOneSegmentTimeout (60-120 s) while baseUnderlay.Close is
+	// still waiting for the sessions, and nothing else wakes it once done is closed. Without a
+	// second deadline the socket - and the peer's view of the connection - survives until that
+	// timeout expires. A relay watching the peer therefore keeps counting the connection long
+	// after Close returned. PacketUnderlay.Close has done this since its own close path was
+	// fixed; the stream path was simply missing the same line.
+	t.conn.SetDeadline(time.Now())
 	return nil
 }
 
