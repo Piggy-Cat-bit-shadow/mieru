@@ -156,6 +156,14 @@ func (mc *mieruClient) DialContext(ctx context.Context, addr net.Addr) (net.Conn
 		earlyConn.SetRequest(req)
 		return earlyConn, nil
 	}
-	_, err = internal.PostDialHandshake(conn, netAddrSpec)
-	return conn, err
+	if _, err = internal.PostDialHandshake(ctx, conn, netAddrSpec); err != nil {
+		// The session was created by this call and the handshake failed, so the
+		// session is this function's to terminate. Closing it here releases the
+		// session from the Mux (and from any Underlay it shares with healthy
+		// sessions) instead of leaving a half-open session to the caller. The
+		// caller receives no connection together with an error.
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }

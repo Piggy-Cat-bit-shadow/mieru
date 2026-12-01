@@ -17,8 +17,10 @@ package internal_test
 
 import (
 	"io"
+	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/enfein/mieru/v3/apis/constant"
 	"github.com/enfein/mieru/v3/apis/internal"
@@ -97,4 +99,48 @@ func TestEarlyConnRequest(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+// Close must not wait for a lazy handshake that is blocked on the peer. The
+// old implementation performed Close through the same sync.Once the first
+// Write was still executing, so it inherited whatever the handshake was
+// waiting for (the request write had no deadline at all).
+func TestEarlyConnCloseDoesNotWaitForAPendingHandshake(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+	// The fake peer never reads, so the request write blocks.
+
+	conn := internal.NewEarlyConn(clientConn)
+	conn.SetRequest(&model.Request{
+		Command: constant.Socks5ConnectCmd,
+		DstAddr: model.AddrSpec{FQDN: "example.com", Port: 80},
+	})
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte("ping"))
+		writeDone <- err
+	}()
+	// Give the writer time to enter the blocking write.
+	time.Sleep(100 * time.Millisecond)
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- conn.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() waited for the pending handshake instead of closing the connection")
+	}
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("Write() succeeded after the connection was closed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the blocked Write() did not return after Close()")
+	}
 }

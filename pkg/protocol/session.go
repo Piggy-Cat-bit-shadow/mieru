@@ -162,10 +162,16 @@ type Session struct {
 	closedChan     chan struct{} // indicate the session is closed
 	readDeadline   atomic.Int64  // read deadline, in microseconds since Unix epoch
 	writeDeadline  atomic.Int64  // write deadline, in microseconds since Unix epoch
-	inputHasErr    atomic.Bool   // input has error
-	inputErr       chan error    // this channel is closed when input has error
-	outputHasErr   atomic.Bool   // output has error
-	outputErr      chan error    // this channel is closed when output has error
+	// readDeadlineWake wakes a Read that is already blocked when the read
+	// deadline moves. net.Conn requires SetReadDeadline to affect a currently
+	// blocked Read, and the API layer relies on that: a context cancellation
+	// moves the session deadline to "now" to abort a handshake response read.
+	// Buffered by one so a setter never blocks.
+	readDeadlineWake chan struct{}
+	inputHasErr      atomic.Bool // input has error
+	inputErr         chan error  // this channel is closed when input has error
+	outputHasErr     atomic.Bool // output has error
+	outputErr        chan error  // this channel is closed when output has error
 
 	// writeEndSent is true after CloseWrite enqueued the write-end frame.
 	// It is only accessed while wLock is held, which is the same lock that
@@ -293,6 +299,7 @@ func newSessionWithServerUserPolicy(
 		trafficPattern:            trafficPattern,
 		ready:                     make(chan struct{}),
 		closedChan:                make(chan struct{}),
+		readDeadlineWake:          make(chan struct{}, 1),
 		inputErr:                  make(chan error),
 		outputErr:                 make(chan error),
 		peerCapabilityKnown:       make(chan struct{}),
@@ -545,6 +552,19 @@ func (s *Session) Read(b []byte) (n int, err error) {
 				return 0, io.EOF
 			case <-s.inputErr:
 				return 0, io.ErrUnexpectedEOF
+			case <-s.readDeadlineWake:
+				// The deadline moved while this Read was blocked. Re-read it
+				// instead of keeping the timer armed at entry: a deadline set to
+				// "now" (the API's context-cancellation path) ends the read, and
+				// a later one replaces the timer.
+				timeC = nil
+				if readDeadline := s.readDeadline.Load(); readDeadline != 0 {
+					deadline := time.UnixMicro(readDeadline)
+					if !time.Now().Before(deadline) {
+						return 0, stderror.ErrTimeout
+					}
+					timeC = time.After(time.Until(deadline))
+				}
 			case <-timeC:
 				return 0, stderror.ErrTimeout
 			case <-s.recvQueue.chanNotEmptyEvent:
@@ -909,17 +929,30 @@ func (s *Session) SetDeadline(t time.Time) error {
 	}
 	s.readDeadline.Store(micros)
 	s.writeDeadline.Store(micros)
+	s.wakeReadOnDeadlineChange()
 	return nil
 }
 
 // SetReadDeadline implements net.Conn.
+//
+// It also wakes a Read that is already blocked: the deadline is re-read when
+// that Read observes the wake, so a deadline set to "now" aborts it with a
+// timeout instead of waiting for data or a close.
 func (s *Session) SetReadDeadline(t time.Time) error {
 	micros := t.UnixMicro()
 	if t.IsZero() {
 		micros = 0
 	}
 	s.readDeadline.Store(micros)
+	s.wakeReadOnDeadlineChange()
 	return nil
+}
+
+func (s *Session) wakeReadOnDeadlineChange() {
+	select {
+	case s.readDeadlineWake <- struct{}{}:
+	default:
+	}
 }
 
 // SetWriteDeadline implements net.Conn.
