@@ -23,6 +23,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/enfein/mieru/v3/pkg/common"
 )
 
 // newReceiveQuotaPair creates a receive pair whose underlay either enforces the
@@ -363,5 +365,57 @@ func TestReceiveQuotaMinimumAdmitsMaximumSegment(t *testing.T) {
 	}
 	if got := session.UnreadPayloadBytes(); got != 0 {
 		t.Fatalf("unread payload bytes after read = %d, want 0", got)
+	}
+}
+
+// TestDeliveryRefusesStreamPayloadAfterCloseInitiated is the regression guard for
+// the close window on the stream transport: between Close() and the terminal
+// teardown the reader is still running, and a payload frame it could not admit
+// against the quota (because the session started closing while the reader was
+// parked) must not be accounted and published anyway. Doing so is what let a
+// closing session hold quota + one segment, and let the application read more
+// than the quota after Close.
+func TestDeliveryRefusesStreamPayloadAfterCloseInitiated(t *testing.T) {
+	quota := int64(MinReceiveByteQuota)
+	p := newReceiveQuotaPair(t, quota, true)
+	session := p.addSession(t, 61)
+
+	// The segment carries no reservation, which is the state of a payload whose
+	// admission the reader could not obtain: the quota was full and the session
+	// started closing while the reader was parked.
+	session.markClosing()
+	seg := quotaTestSegment(61, 0, quotaTestPayload(0, maxPDU))
+	if delivered := p.receiver.deliverSegmentToSession(session, seg); delivered {
+		t.Fatal("a closing stream session accepted a payload segment")
+	}
+	if got := session.UnreadPayloadBytes(); got != 0 {
+		t.Fatalf("unread payload bytes after refusing a late segment = %d, want 0", got)
+	}
+	if got := session.recvQueue.Len(); got != 0 {
+		t.Fatalf("receive queue length after refusing a late segment = %d, want 0", got)
+	}
+	if seg.recvOwner != nil {
+		t.Fatal("a refused segment kept a payload owner, so its accounting is not released")
+	}
+}
+
+// TestDeliveryKeepsDrainingPacketPayloadWhileClosing locks in the other half of
+// the rule: the packet transport is unordered, so its close negotiation waits for
+// payload segments that are still being retransmitted. Those arrive after the
+// peer's close request and must keep being delivered, otherwise the stream is
+// truncated at close.
+func TestDeliveryKeepsDrainingPacketPayloadWhileClosing(t *testing.T) {
+	quota := int64(MinReceiveByteQuota)
+	p := newReceiveQuotaPair(t, quota, true)
+	session := p.addSession(t, 62)
+	session.transportProtocol = common.PacketTransport
+
+	session.markClosing()
+	seg := quotaTestSegment(62, 0, quotaTestPayload(0, maxPDU))
+	if delivered := p.receiver.deliverSegmentToSession(session, seg); !delivered {
+		t.Fatal("a closing packet session refused a payload segment the close negotiation still waits for")
+	}
+	if got := session.UnreadPayloadBytes(); got != int64(maxPDU) {
+		t.Fatalf("unread payload bytes after draining a packet segment = %d, want %d", got, maxPDU)
 	}
 }

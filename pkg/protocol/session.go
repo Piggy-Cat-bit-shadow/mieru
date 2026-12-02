@@ -492,6 +492,20 @@ func (s *Session) waitReceivePayload(ctx context.Context, abort <-chan struct{},
 	}
 }
 
+// refusesLatePayload reports whether a received payload segment must be dropped
+// instead of being accounted and published to the application.
+//
+// On the stream transport the close is ordered after the payload: once this
+// session has announced that it is closing, a payload frame that arrives after
+// that point is late, will never be read, and must not be counted or published.
+// The packet transport is not ordered: the peer's close request can overtake
+// payload segments that are still being retransmitted, and the close
+// negotiation in inputClose() waits for exactly those. Dropping them there would
+// truncate the stream, so the packet transport keeps its own rules.
+func (s *Session) refusesLatePayload() bool {
+	return s.transportProtocol == common.StreamTransport && s.closeInitiated.Load()
+}
+
 // accountSegmentPayload starts accounting the payload of seg to this session.
 // It is a no-op when the segment was already reserved or accounted, so moving
 // the same payload between receive containers never counts it twice.
@@ -1319,7 +1333,13 @@ func (s *Session) inputData(seg *segment) error {
 			return nil
 		}
 		s.recvMu.Lock()
-		if s.recvClosed {
+		if s.recvClosed || s.refusesLatePayload() {
+			// recvClosed is the terminal teardown. A late payload is the window
+			// between the moment this session announced it is closing and that
+			// teardown: without this gate the window kept republishing newly
+			// arrived payload - over the receive quota when the reader could not
+			// admit it, and up to the quota again each time the application
+			// read.
 			s.recvMu.Unlock()
 			releaseSegmentPayload(seg)
 			return nil
@@ -1382,6 +1402,15 @@ func (s *Session) inputData(seg *segment) error {
 		}
 		hasRecvQueueSpace := s.waitForRecvQueueSpace()
 		s.recvMu.Lock()
+		// The stream transport is ordered, so a payload that arrives after this
+		// session announced it is closing is genuinely late and there is nothing
+		// left to honour: the close-negotiation gate above (StreamTransport)
+		// covers it. The packet transport is not ordered: the peer's close
+		// request can overtake payload segments that are still being
+		// retransmitted, and those are exactly what the close-negotiation
+		// drain in inputClose() waits for. Gating this branch on closeInitiated
+		// would drop them and truncate the stream, so it stays on the terminal
+		// teardown only.
 		if s.recvClosed {
 			s.recvMu.Unlock()
 			releaseSegmentPayload(seg)

@@ -285,6 +285,16 @@ func (b *baseUnderlay) deliverSegmentToSession(s *Session, seg *segment) bool {
 		releaseSegmentPayload(seg)
 		return false
 	}
+	// A session that has already announced it is closing must not take new
+	// payload into its accounting, because that payload will not be published to
+	// the application (see inputData) and counting it first is what let a
+	// closing session hold more than the receive quota it declared. The packet
+	// transport keeps draining retransmits during close negotiation, so the
+	// question is answered by the session, not by the underlay.
+	if s.refusesLatePayload() {
+		releaseSegmentPayload(seg)
+		return false
+	}
 	// Count the payload at the ownership transfer. A segment that was already
 	// admitted against the byte quota is already accounted, and
 	// accountSegmentPayload is then a no-op.
