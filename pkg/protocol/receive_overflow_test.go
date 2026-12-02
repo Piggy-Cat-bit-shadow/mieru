@@ -188,8 +188,21 @@ func TestSharedUnderlayOverflowFailsOnlyTheSlowSession(t *testing.T) {
 		t.Fatalf("slow session recvQueue length after the overflow close = %d, want at most %d", queued, segmentTreeCapacity)
 	}
 	wantGauge := int64(queued) * slowPayloadSize
-	if got := slow.UnreadPayloadBytes(); got != wantGauge {
-		t.Fatalf("slow session unread payload bytes after the overflow close = %d, want the %d queued bytes", got, wantGauge)
+	// The underlay reader goroutine is not part of slow.wg. After it hands the
+	// segment that triggered the overflow to failReceiveOverflow it still has
+	// to release that segment's accounting, so the gauge reaches its final
+	// value slightly after closedChan closes. Wait for the invariant instead of
+	// asserting on the instantaneous value.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := slow.UnreadPayloadBytes()
+		if got == wantGauge {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slow session unread payload bytes after the overflow close = %d, want the %d queued bytes", got, wantGauge)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Logf("slow session failed with %d queued segments (%d payload bytes) out of %d segments written; bounded by %d + %d queue slots",
 		queued, wantGauge, slowSegments, segmentTreeCapacity, segmentChanCapacity)

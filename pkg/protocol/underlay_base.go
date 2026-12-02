@@ -113,7 +113,7 @@ func (b *baseUnderlay) Close() error {
 
 	b.sessionMap.Range(func(k, v any) bool {
 		s := v.(*Session)
-		s.Close()
+		s.closeWithError(io.ErrClosedPipe)
 		s.wg.Wait()
 		return true
 	})
@@ -208,7 +208,7 @@ func (b *baseUnderlay) RemoveSession(s *Session) error {
 	}
 
 	b.sessionMap.Delete(s.id)
-	s.Close()
+	s.closeWithError(io.ErrClosedPipe)
 	s.wg.Wait()
 	// The input loop has stopped. Drain anything that was still parked so a
 	// removed session does not retain receive payload or accounting.
@@ -313,6 +313,16 @@ func (b *baseUnderlay) deliverSegmentToSession(s *Session, seg *segment) bool {
 		select {
 		case <-s.recvChanSpace:
 			// The input loop took a segment out of recvChan.
+		case <-s.closingChan:
+			// Close() or shutdown started. See waitReceivePayload: the old
+			// close path closed closedChan when the close was initiated, while
+			// the upstream state machine closes it at terminal teardown only.
+			// Release under recvMu so this cannot interleave with
+			// closeReceive's drain of the same segment ownership state.
+			s.recvMu.Lock()
+			releaseSegmentPayload(seg)
+			s.recvMu.Unlock()
+			return false
 		case <-s.closedChan:
 			releaseSegmentPayload(seg)
 			return false
