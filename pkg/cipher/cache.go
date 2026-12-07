@@ -283,7 +283,7 @@ func getCachedCiphers(password string, now time.Time) (*cachedCiphers, error) {
 	// If not found, generate the stateless []BlockCipher.
 	blockCiphers, err := newBlockCipherList([]byte(password), now)
 	if err != nil {
-		return nil, fmt.Errorf("newBlockCipherList() failed: %v", err)
+		return nil, fmt.Errorf("newBlockCipherList() failed: %w", err)
 	}
 
 	// Insert to cache. The generation was claimed before the derivation above
