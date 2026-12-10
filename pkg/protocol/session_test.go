@@ -1730,3 +1730,29 @@ func (f *filterPacketListenerFactory) ListenPacket(ctx context.Context, network,
 	}
 	return &filterPacketConn{PacketConn: conn, shouldDropWrite: f.shouldDropWrite}, nil
 }
+
+func TestPacketTxTimeoutBackoff(t *testing.T) {
+	// The RTT estimator is this fork's own, so only the backoff table is asserted: the base RTO the
+	// upstream test also checked is a different formula here and is covered by the RTT tests.
+
+	tests := []struct {
+		name    string
+		rto     time.Duration
+		txCount byte
+		want    time.Duration
+	}{
+		{name: "first transmission uses 1x RTO", rto: 400 * time.Millisecond, txCount: 1, want: 400 * time.Millisecond},
+		{name: "first retry uses 1.5x RTO", rto: 400 * time.Millisecond, txCount: 2, want: 600 * time.Millisecond},
+		{name: "second retry preserves fractional 2.25x RTO", rto: 400 * time.Millisecond, txCount: 3, want: 900 * time.Millisecond},
+		{name: "third retry preserves fractional 3.375x RTO", rto: 400 * time.Millisecond, txCount: 4, want: 1350 * time.Millisecond},
+		{name: "capped at maxBackOffDuration", rto: 2 * time.Second, txCount: 4, want: maxBackOffDuration},
+		{name: "large txCount does not overflow", rto: 2 * time.Second, txCount: 200, want: maxBackOffDuration},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := packetTxTimeout(test.rto, test.txCount); got != test.want {
+				t.Fatalf("packetTxTimeout(%v, %d) = %v, want %v", test.rto, test.txCount, got, test.want)
+			}
+		})
+	}
+}

@@ -102,19 +102,19 @@ const (
 	// Send timeout back off multiplier.
 	txTimeoutBackOff = 1.5
 	// Maximum back off duration.
-	maxBackOffDuration = 10 * time.Second
+	maxBackOffDuration = 5 * time.Second
 
 	// Maximum transmissions of closeSessionRequest after all prior segments are acknowledged.
-	closeRequestTxLimit = 5
+	closeRequestTxLimit = 3
 	// Minimum transmissions of an unacknowledged segment before a closing session times out on stall.
-	closeDataTxLimit = 5
+	closeDataTxLimit = 3
 	// Maximum time without cumulative ACK progress after Close() before aborting drain.
-	closeDrainStallTimeout = 5 * time.Second
+	closeDrainStallTimeout = 3 * time.Second
 
 	// Bounds on how long a packet receiver waits for missing segments before a received closeSessionRequest.
-	minRemoteCloseGracePeriod     = 200 * time.Millisecond
+	minRemoteCloseGracePeriod     = 100 * time.Millisecond
 	defaultRemoteCloseGracePeriod = 500 * time.Millisecond
-	maxRemoteCloseGracePeriod     = 2 * time.Second
+	maxRemoteCloseGracePeriod     = 1 * time.Second
 )
 
 var (
@@ -2146,7 +2146,7 @@ func (s *Session) runOutputOncePacket() {
 			}
 			seg.txCount++
 			seg.txTime = s.clock.Now().UnixMicro()
-			seg.txTimeout = mathext.Min(s.rttStat.RTO()*time.Duration(math.Pow(txTimeoutBackOff, float64(seg.txCount))), maxBackOffDuration)
+			seg.txTimeout = packetTxTimeout(s.rttStat.RTO(), seg.txCount)
 			if isDataAckProtocol(seg.metadata.Protocol()) {
 				das, _ := toDataAckStruct(seg.metadata)
 				das.unAckSeq = s.nextRecv.Load()
@@ -2405,6 +2405,22 @@ func (s *Session) markClosing() {
 	s.closingOnce.Do(func() {
 		close(s.closingChan)
 	})
+}
+
+// packetTxTimeout is the retransmission timeout for the txCount-th transmission.
+//
+// txCount is 1-based (output increments it before computing), so the first transmission waits one
+// RTO and every retry backs off by txTimeoutBackOff. It used to be computed inline with the raw
+// exponent, which charged 1.5x on the FIRST timeout - a packet that was merely lost once waited half
+// an RTO too long, and the error compounded with each retry. Extracted so the fractional backoff and
+// the cap can be tested without a live session.
+func packetTxTimeout(rto time.Duration, txCount byte) time.Duration {
+	exponent := mathext.Max(0, int(txCount)-1)
+	backoff := float64(rto) * math.Pow(txTimeoutBackOff, float64(exponent))
+	if backoff >= float64(maxBackOffDuration) {
+		return maxBackOffDuration
+	}
+	return time.Duration(backoff)
 }
 
 func (s *Session) canSendCloseRequest() bool {

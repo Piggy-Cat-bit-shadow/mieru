@@ -126,7 +126,11 @@ func (u *PacketUnderlay) Close() error {
 	default:
 	}
 
-	log.Debugf("Closing %v", u)
+	if u.isClient {
+		log.Debugf("Closing %v", u)
+	} else {
+		log.Infof("Closing %v", u) // Doesn't expose client details.
+	}
 	u.sessionCleanTicker.Stop()
 	// Unblock any pending I/O before closing sessions.
 	u.conn.SetReadDeadline(time.Now())
@@ -922,10 +926,13 @@ func (u *PacketUnderlay) cleanSessions() {
 		session := v.(*Session)
 		select {
 		case <-session.closedChan:
-			log.Debugf("Found closed %v", session)
+			if log.IsLevelEnabled(log.TraceLevel) {
+				log.Tracef("Found closed %v", session)
+			}
 			if err := u.RemoveSession(session); err != nil {
 				log.Debugf("%v RemoveSession() failed: %v", u, err)
 			}
+			return true
 		default:
 		}
 		if session.clock.Now().UnixMicro()-session.lastRXTime.Load() > idleSessionTimeout.Microseconds() {
