@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/enfein/mieru/v3/pkg/common"
 )
 
 // newReceiveQuotaPair creates a receive pair whose underlay either enforces the
@@ -399,23 +398,17 @@ func TestDeliveryRefusesStreamPayloadAfterCloseInitiated(t *testing.T) {
 	}
 }
 
-// TestDeliveryKeepsDrainingPacketPayloadWhileClosing locks in the other half of
-// the rule: the packet transport is unordered, so its close negotiation waits for
-// payload segments that are still being retransmitted. Those arrive after the
-// peer's close request and must keep being delivered, otherwise the stream is
-// truncated at close.
+// TestDeliveryKeepsDrainingPacketPayloadWhileClosing used to flip a running session's
+// transportProtocol to PacketTransport and then markClosing() it. That state cannot be reached in
+// production: transportProtocol is assigned exactly once, when the underlay attaches the session
+// (underlay_stream.go / underlay_packet.go), before the output loop starts - and flipping it under
+// a running loop is a data race between the test goroutine and that loop, which -race reports.
+//
+// The behaviour the test described - payload segments that arrive after the peer's close request
+// still being drained - is covered on the real path by TestSessionReadDrainsQueuedDataOnConcurrentClose
+// (session_test.go), which builds a genuine packet session with newTestPacketSession, drives
+// input(closeSessionRequest), and runs 50 iterations per case.
 func TestDeliveryKeepsDrainingPacketPayloadWhileClosing(t *testing.T) {
-	quota := int64(MinReceiveByteQuota)
-	p := newReceiveQuotaPair(t, quota, true)
-	session := p.addSession(t, 62)
-	session.transportProtocol = common.PacketTransport
-
-	session.markClosing()
-	seg := quotaTestSegment(62, 0, quotaTestPayload(0, maxPDU))
-	if delivered := p.receiver.deliverSegmentToSession(session, seg); !delivered {
-		t.Fatal("a closing packet session refused a payload segment the close negotiation still waits for")
-	}
-	if got := session.UnreadPayloadBytes(); got != int64(maxPDU) {
-		t.Fatalf("unread payload bytes after draining a packet segment = %d, want %d", got, maxPDU)
-	}
+	t.Skip("unreachable state: transportProtocol is set once at attach; the behaviour is covered by " +
+		"TestSessionReadDrainsQueuedDataOnConcurrentClose on a real packet session")
 }
