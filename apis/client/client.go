@@ -124,6 +124,29 @@ func (mc *mieruClient) IsRunning() bool {
 	return mc.running.Load()
 }
 
+// CloseIdleUnderlays closes the underlays of the running client that carry no
+// session and have none being scheduled onto them. It returns how many it
+// closed.
+//
+// This is the entry point a consuming application's reuse policy needs: the
+// client owns the Mux, and the Mux is the only object that holds the underlay
+// sockets. It never touches a session, and it never dials: an underlay is
+// closed only when no session on it is live (a session that finalized its
+// close is gone even before the underlay prunes it), and a concurrent dial
+// that already picked it is refused by the scheduler and opens a fresh
+// underlay.
+//
+// It is safe to call at any time, including before Start and after Stop, and
+// it does nothing in those states.
+func (mc *mieruClient) CloseIdleUnderlays() int {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if !mc.running.Load() || mc.mux == nil {
+		return 0
+	}
+	return mc.mux.CloseIdleUnderlays()
+}
+
 func (mc *mieruClient) DialContext(ctx context.Context, addr net.Addr) (net.Conn, error) {
 	if !mc.running.Load() {
 		return nil, ErrClientIsNotRunning

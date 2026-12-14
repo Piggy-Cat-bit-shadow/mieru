@@ -33,7 +33,11 @@ type ScheduleController struct {
 	pending          int // number of pending sessions going to be scheduled
 	lastScheduleTime time.Time
 	disableTime      time.Time // if set, scheduling to the underlay is disabled after this time
-	mu               sync.Mutex
+	// sealed is set when the underlay is being reclaimed. It is stronger than
+	// disableTime: disableTime only refuses scheduling after a deadline,
+	// while a sealed underlay refuses it immediately and forever.
+	sealed bool
+	mu     sync.Mutex
 }
 
 // IncPending increases the number of pending sessions by 1.
@@ -41,6 +45,9 @@ type ScheduleController struct {
 func (c *ScheduleController) IncPending() (ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.sealed {
+		return false
+	}
 	if !c.disableTime.IsZero() && time.Since(c.disableTime) > 0 {
 		return false
 	}
@@ -68,6 +75,9 @@ func (c *ScheduleController) DisableTime() time.Time {
 func (c *ScheduleController) IsDisabled() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.sealed {
+		return true
+	}
 	return !c.disableTime.IsZero() && time.Since(c.disableTime) > 0
 }
 
@@ -92,6 +102,27 @@ func (c *ScheduleController) TryDisableIdle() (ok bool) {
 		return false
 	}
 	c.disableTime = time.Now()
+	return true
+}
+
+// TrySealIdle reserves the right to close an idle underlay.
+//
+// It succeeds only when no session is being scheduled on the underlay. On
+// success the underlay refuses every later schedule, so a dial that picked it
+// before this decision creates a fresh underlay instead of attaching a
+// session to a closed one. The caller is expected to close the underlay
+// immediately: sealing without closing only makes it unreachable for new
+// sessions.
+func (c *ScheduleController) TrySealIdle() (ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sealed {
+		return false
+	}
+	if c.pending > 0 {
+		return false
+	}
+	c.sealed = true
 	return true
 }
 

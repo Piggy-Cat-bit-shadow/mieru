@@ -225,6 +225,32 @@ func (b *baseUnderlay) SessionCount() int {
 	return n
 }
 
+// liveSessionCount returns the number of sessions that have not reached their
+// terminal closed state.
+//
+// It is deliberately not part of the exported Underlay interface: the reclaim
+// path asks for it as an optional capability and falls back to SessionCount().
+// The distinction matters because a session that the application closed stays
+// in sessionMap until the underlay's cleanSessions pass observes closedChan,
+// and that pass runs between blocking reads - so SessionCount() can stay at 1
+// for up to readOneSegmentTimeout after the session is already dead. Reclaim
+// based on SessionCount() would either close nothing or wait for traffic. A
+// session that is merely closing keeps its slot here until finalizeClose, so
+// aborting its close handshake is never the reclaim's doing.
+func (b *baseUnderlay) liveSessionCount() int {
+	n := 0
+	b.sessionMap.Range(func(k, v any) bool {
+		s := v.(*Session)
+		select {
+		case <-s.closedChan:
+		default:
+			n++
+		}
+		return true
+	})
+	return n
+}
+
 func (b *baseUnderlay) SessionInfos() []*appctlpb.SessionInfo {
 	res := make([]*appctlpb.SessionInfo, 0)
 	b.sessionMap.Range(func(k, v any) bool {

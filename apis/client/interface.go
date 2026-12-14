@@ -132,3 +132,18 @@ func NewClient() Client {
 	mc.initOnce()
 	return mc
 }
+
+// IdleUnderlayReleaser is the OPTIONAL capability a client provides when it can
+// drop the underlays that carry no session.
+//
+// It is deliberately not part of Client: adding a method to Client would break
+// every external implementation of the interface, and a client that cannot
+// release idle underlays is still a valid client. A consumer that owns a reuse
+// policy (drop what nobody is using) asserts this interface on the value
+// returned by NewClient.
+type IdleUnderlayReleaser interface {
+	// CloseIdleUnderlays closes the underlays that currently carry no session
+	// and have no session being scheduled onto them, and returns how many it
+	// closed. It must not terminate a session and must not dial.
+	CloseIdleUnderlays() int
+}

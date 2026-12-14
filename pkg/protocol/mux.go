@@ -902,6 +902,86 @@ func (m *Mux) cleanUnderlay(alsoDisableIdleOrOverloadUnderlay bool) {
 	}
 }
 
+// CloseIdleUnderlays closes the client underlays that carry no session and
+// have no session being scheduled onto them, and returns how many it closed.
+//
+// It is the same decision the periodic cleaner makes, minus the idle window.
+// The caller has already decided that reusable state should go now - a
+// DEEP_IDLE release, a memory-pressure pass, a reuse boundary - and waiting
+// for ScheduleController.Idle() would leave the sockets for two more minutes.
+//
+// Only an underlay with no live session AND a successful TrySealIdle() is
+// closed. "Live" means a session that has not finalized its close: a session
+// the application closed stays in sessionMap until the underlay's
+// cleanSessions pass runs between blocking reads, so SessionCount() alone
+// would keep a dead underlay for up to readOneSegmentTimeout. The seal is what
+// makes the liveness check and the close one decision: a session that
+// IncPending()ed before the seal keeps the underlay alive, and a session that
+// tries afterwards is refused and creates its own underlay, so the transport
+// of a live session is never closed here.
+func (m *Mux) CloseIdleUnderlays() int {
+	if m == nil || !m.isClient {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	select {
+	case <-m.done:
+		return 0
+	default:
+	}
+
+	closed := 0
+	n := 0
+	for _, underlay := range m.underlays {
+		select {
+		case <-underlay.Done():
+			continue
+		default:
+		}
+		// A session that has finalized its close is no longer traffic, even
+		// while it is still waiting for the underlay's cleanSessions pass to
+		// remove it from the map.
+		live := underlay.SessionCount()
+		if counter, ok := underlay.(liveSessionCounter); ok {
+			live = counter.liveSessionCount()
+		}
+		if live != 0 {
+			m.underlays[n] = underlay
+			n++
+			continue
+		}
+		if !underlay.Scheduler().TrySealIdle() {
+			m.underlays[n] = underlay
+			n++
+			continue
+		}
+		underlay.Close()
+		closed++
+	}
+
+	for i := n; i < len(m.underlays); i++ {
+		m.underlays[i] = nil
+	}
+	m.underlays = m.underlays[:n]
+	// Reclaim the backing array under the same rule as cleanUnderlay.
+	if cap(m.underlays) > minUnderlayCapacityReclaim && len(m.underlays)*4 <= cap(m.underlays) {
+		reclaimed := make([]Underlay, len(m.underlays))
+		copy(reclaimed, m.underlays)
+		m.underlays = reclaimed
+	}
+	if closed > 0 {
+		log.Debugf("Mux closed %d idle underlays on request", closed)
+	}
+	return closed
+}
+
+// liveSessionCounter is the optional capability an underlay provides when it
+// can distinguish a completed session from one that is still in the map.
+type liveSessionCounter interface {
+	liveSessionCount() int
+}
+
 type muxAcceptErr struct {
 	done chan struct{}
 	once sync.Once
