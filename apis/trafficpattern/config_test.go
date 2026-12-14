@@ -499,6 +499,45 @@ func TestEncodeDecode(t *testing.T) {
 	}
 }
 
+// TestLegacyTCPFragmentConfigStillWorks verifies that a traffic pattern created
+// before target/minLen/maxLen/maxFragments existed can still be decoded, turned
+// into an effective config and validated.
+func TestLegacyTCPFragmentConfigStillWorks(t *testing.T) {
+	legacy := &appctlpb.TrafficPattern{
+		Seed: proto.Int32(42),
+		TcpFragment: &appctlpb.TCPFragment{
+			Enable:     proto.Bool(true),
+			MaxSleepMs: proto.Int32(25),
+		},
+	}
+
+	decoded, err := Decode(Encode(legacy))
+	if err != nil {
+		t.Fatalf("Decode() failed: %v", err)
+	}
+	if !decoded.GetTcpFragment().GetEnable() || decoded.GetTcpFragment().GetMaxSleepMs() != 25 {
+		t.Fatalf("decoded legacy TCP fragment = %v, want enable=true maxSleepMs=25", decoded.GetTcpFragment())
+	}
+	if decoded.GetTcpFragment().Target != nil || decoded.GetTcpFragment().MinLen != nil || decoded.GetTcpFragment().MaxLen != nil || decoded.GetTcpFragment().MaxFragments != nil {
+		t.Fatalf("decoded legacy TCP fragment unexpectedly has new fields: %v", decoded.GetTcpFragment())
+	}
+
+	cfg, err := NewConfig(decoded)
+	if err != nil {
+		t.Fatalf("NewConfig() failed: %v", err)
+	}
+	effective := cfg.Effective().GetTcpFragment()
+	if !effective.GetEnable() || effective.GetMaxSleepMs() != 25 {
+		t.Errorf("effective legacy TCP fragment = %v, want enable=true maxSleepMs=25", effective)
+	}
+	if effective.Target == nil || effective.MinLen == nil || effective.MaxLen == nil || effective.MaxFragments == nil {
+		t.Errorf("expected missing new TCP fragment fields to be filled in, got %v", effective)
+	}
+	if err := Validate(cfg.Effective()); err != nil {
+		t.Errorf("Validate(Effective()) failed for legacy config: %v", err)
+	}
+}
+
 func TestDecodeEmptyString(t *testing.T) {
 	trafficPattern, err := Decode("")
 	if err != nil {

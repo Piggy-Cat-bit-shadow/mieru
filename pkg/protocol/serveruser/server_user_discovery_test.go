@@ -112,6 +112,66 @@ func TestUserDiscoveryMandatoryHint(t *testing.T) {
 	}
 }
 
+// TestUserDiscoveryLegalAndIllegalCredentials records the authentication
+// behavior after userHintIsMandatory is deprecated: a legal credential with a
+// matching hint succeeds, while a wrong credential, a missing hint and an
+// unmatched hint are rejected. Legacy configurations that set
+// userHintIsMandatory=false no longer relax the hint requirement.
+func TestUserDiscoveryLegalAndIllegalCredentials(t *testing.T) {
+	const userName = "credential-matrix-user"
+	credential := cipher.HashPassword([]byte("correct-password"), []byte(userName))
+	wrongCredential := cipher.HashPassword([]byte("wrong-password"), []byte(userName))
+	users := userMap(makeTestUser(userName, credential))
+	plaintext := newDummyMetadata()
+
+	cases := []struct {
+		name      string
+		encrypted []byte
+		wantUser  string
+	}{
+		{
+			name:      "legal_credential_matching_hint",
+			encrypted: encryptDiscoveryMetadata(t, credential, userName, users, true, plaintext),
+			wantUser:  userName,
+		},
+		{
+			name:      "illegal_credential_matching_hint",
+			encrypted: encryptDiscoveryMetadata(t, wrongCredential, userName, users, true, plaintext),
+		},
+		{
+			name:      "legal_credential_missing_hint",
+			encrypted: encryptDiscoveryMetadata(t, credential, "", users, false, plaintext),
+		},
+		{
+			name:      "legal_credential_unmatched_hint",
+			encrypted: encryptDiscoveryMetadata(t, credential, "unregistered-user", users, false, plaintext),
+		},
+	}
+
+	for _, tc := range cases {
+		for _, transport := range discoveryTransports {
+			t.Run(tc.name+"/"+transport.name, func(t *testing.T) {
+				decryptedMetadata, matchedUser, err := transport.discover(users, tc.encrypted)
+				if tc.wantUser == "" {
+					if err == nil {
+						t.Fatalf("discovery accepted illegal credentials as user %q", matchedUser)
+					}
+					if decryptedMetadata != nil || matchedUser != "" {
+						t.Fatalf("rejected discovery returned (metadata=%x, user=%q)", decryptedMetadata, matchedUser)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("discovery rejected legal credentials: %v", err)
+				}
+				if !bytes.Equal(decryptedMetadata, plaintext) || matchedUser != tc.wantUser {
+					t.Fatalf("discovery = (%x, %q), want (%x, %q)", decryptedMetadata, matchedUser, plaintext, tc.wantUser)
+				}
+			})
+		}
+	}
+}
+
 // TestUserDiscoveryHintPrecedence records selected identity semantics
 // when credentials are shared. Even if a nonmatching user somehow has
 // the same credential as the hinted user, the hinted user must

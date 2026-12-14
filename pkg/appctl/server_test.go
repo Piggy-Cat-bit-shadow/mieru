@@ -115,6 +115,99 @@ func TestMergeServerConfig(t *testing.T) {
 	}
 }
 
+// TestServerConfigDeprecatedUserHintAndLegacyTrafficPattern verifies that a
+// server configuration written before the userHintIsMandatory deprecation and
+// before the new TCP fragment fields still loads, validates and starts.
+func TestServerConfigDeprecatedUserHintAndLegacyTrafficPattern(t *testing.T) {
+	cases := []struct {
+		name   string
+		format string
+		hint   bool
+	}{
+		{name: "json userHint true", format: "json", hint: true},
+		{name: "json userHint false", format: "json", hint: false},
+		{name: "protobuf userHint true", format: "pb", hint: true},
+	}
+
+	oldPath, oldDir := cachedServerConfigFilePath, cachedServerConfigDir
+	t.Cleanup(func() {
+		cachedServerConfigFilePath = oldPath
+		cachedServerConfigDir = oldDir
+	})
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cachedServerConfigDir = dir
+			cachedServerConfigFilePath = dir + string(os.PathSeparator) + "server." + c.format
+
+			legacy := &pb.ServerConfig{
+				PortBindings: []*pb.PortBinding{{Port: proto.Int32(8000), Protocol: pb.TransportProtocol_TCP.Enum()}},
+				Users:        []*pb.User{{Name: proto.String("legacy-user"), Password: proto.String("legacy-password")}},
+				AdvancedSettings: &pb.ServerAdvancedSettings{
+					UserHintIsMandatory: proto.Bool(c.hint),
+				},
+				TrafficPattern: &pb.TrafficPattern{
+					Seed: proto.Int32(42),
+					TcpFragment: &pb.TCPFragment{
+						Enable:     proto.Bool(true),
+						MaxSleepMs: proto.Int32(25),
+					},
+				},
+			}
+
+			var data []byte
+			var err error
+			if c.format == "json" {
+				data = []byte(fmt.Sprintf(`{
+  "portBindings": [{"port": 8000, "protocol": "TCP"}],
+  "users": [{"name": "legacy-user", "password": "legacy-password"}],
+  "advancedSettings": {"userHintIsMandatory": %t},
+  "trafficPattern": {"seed": 42, "tcpFragment": {"enable": true, "maxSleepMs": 25}}
+}`, c.hint))
+			} else {
+				data, err = proto.Marshal(legacy)
+				if err != nil {
+					t.Fatalf("proto.Marshal() failed: %v", err)
+				}
+			}
+			if err := os.WriteFile(cachedServerConfigFilePath, data, 0600); err != nil {
+				t.Fatalf("os.WriteFile() failed: %v", err)
+			}
+
+			config, err := LoadServerConfig()
+			if err != nil {
+				t.Fatalf("LoadServerConfig() failed: %v", err)
+			}
+			if got := config.GetAdvancedSettings().GetUserHintIsMandatory(); got != c.hint {
+				t.Errorf("userHintIsMandatory = %v, want %v", got, c.hint)
+			}
+			fragment := config.GetTrafficPattern().GetTcpFragment()
+			if !fragment.GetEnable() || fragment.GetMaxSleepMs() != 25 {
+				t.Errorf("legacy TCP fragment = %v, want enable=true maxSleepMs=25", fragment)
+			}
+			if fragment.Target != nil || fragment.MinLen != nil || fragment.MaxLen != nil || fragment.MaxFragments != nil {
+				t.Errorf("legacy TCP fragment unexpectedly has new fields: %v", fragment)
+			}
+			if err := ValidateFullServerConfig(config); err != nil {
+				t.Errorf("ValidateFullServerConfig() failed for legacy config: %v", err)
+			}
+			proxy, err := newServerProxy(config)
+			if err != nil {
+				t.Fatalf("newServerProxy() failed for legacy config: %v", err)
+			}
+			t.Cleanup(func() {
+				if proxy.socks5Server != nil {
+					_ = proxy.socks5Server.Close()
+				}
+				if proxy.mux != nil {
+					_ = proxy.mux.Close()
+				}
+			})
+		})
+	}
+}
+
 func TestServerApplyReject(t *testing.T) {
 	validConfig := func() *pb.ServerConfig {
 		return &pb.ServerConfig{
