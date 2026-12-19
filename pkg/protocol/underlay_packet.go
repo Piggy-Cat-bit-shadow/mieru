@@ -132,10 +132,16 @@ func (u *PacketUnderlay) Close() error {
 		log.Infof("Closing %v", u) // Doesn't expose client details.
 	}
 	u.sessionCleanTicker.Stop()
-	// Unblock any pending I/O before closing sessions.
-	u.conn.SetReadDeadline(time.Now())
+	// Close the sessions while the socket still has both directions usable.
+	// PacketTransport sessions send an abort close request from
+	// baseUnderlay.Close (see Session.closeWithError); waking the receiver
+	// first lets a read error finish RunEventLoop and close the socket before
+	// those frames are written. baseUnderlay.Close closes done only after every
+	// session has been finalized, so once it returns no close frame is pending.
 	u.baseUnderlay.Close()
 	// The receiver might have rearmed its idle deadline during session cleanup.
+	// done is already closed, so this wake-up makes RunEventLoop exit and close
+	// the transport.
 	u.conn.SetReadDeadline(time.Now())
 	return nil
 }
@@ -197,7 +203,15 @@ func (u *PacketUnderlay) RunEventLoop(ctx context.Context) error {
 	if u.conn == nil {
 		return stderror.ErrNullPointer
 	}
-	defer u.conn.Close()
+	defer func() {
+		// PacketUnderlay.Close writes abort close frames for live sessions while
+		// holding closeMutex. Take the same lock before closing the transport so
+		// a read error racing that close cannot tear the socket down under the
+		// session close path.
+		u.closeMutex.Lock()
+		_ = u.conn.Close()
+		u.closeMutex.Unlock()
+	}()
 
 	for {
 		select {
@@ -274,7 +288,11 @@ func (u *PacketUnderlay) RunEventLoop(ctx context.Context) error {
 						block:     seg.block,
 					}
 					if err := u.writeOneSegment(closeReq, addr); err != nil {
-						return fmt.Errorf("writeOneSegment() failed: %w", err)
+						// This is a best-effort reply for a late datagram of a
+						// session that is already gone. A failed datagram write
+						// here says nothing about the other sessions sharing
+						// the underlay; keep reading for them.
+						log.Debugf("%v writeOneSegment(closeSessionRequest) for unknown session %d failed: %v", u, das.sessionID, err)
 					}
 				}
 				continue

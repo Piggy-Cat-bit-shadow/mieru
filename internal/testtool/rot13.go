@@ -21,6 +21,7 @@ import (
 	mrand "math/rand"
 	"net"
 	"regexp"
+	"sync"
 
 	"github.com/enfein/mieru/v3/pkg/stderror"
 )
@@ -103,14 +104,18 @@ func NewTestHelperServer() *TestHelperServer {
 // Serve serves incoming connections.
 func (s *TestHelperServer) Serve(l net.Listener) error {
 	var connErr error
+	var connErrMu sync.Mutex
 	for {
 		select {
 		case <-s.done:
 			return nil
 		default:
 		}
-		if connErr != nil {
-			return connErr
+		connErrMu.Lock()
+		err := connErr
+		connErrMu.Unlock()
+		if err != nil {
+			return err
 		}
 		conn, err := l.Accept()
 		if err != nil {
@@ -122,7 +127,9 @@ func (s *TestHelperServer) Serve(l net.Listener) error {
 		go func() {
 			err := TestHelperServeConn(conn)
 			if err != nil && !stderror.IsEOF(err) && !stderror.IsClosed(err) {
+				connErrMu.Lock()
 				connErr = err
+				connErrMu.Unlock()
 			}
 		}()
 	}
