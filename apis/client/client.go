@@ -17,7 +17,9 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -148,9 +150,18 @@ func (mc *mieruClient) CloseIdleUnderlays() int {
 }
 
 func (mc *mieruClient) DialContext(ctx context.Context, addr net.Addr) (net.Conn, error) {
-	if !mc.running.Load() {
+	mc.mu.Lock()
+	if !mc.running.Load() || mc.mux == nil || mc.config == nil || mc.config.Profile == nil {
+		mc.mu.Unlock()
 		return nil, ErrClientIsNotRunning
 	}
+	// Snapshot the current generation while holding the lifecycle lock. Stop
+	// may close this Mux concurrently: the Mux then refuses or tears down every
+	// dial that had not completed its publication before done was closed, and
+	// this call must not keep reading fields that Start/Stop/Store can replace.
+	mux := mc.mux
+	profile := mc.config.Profile
+	mc.mu.Unlock()
 
 	// Check destination address.
 	var netAddrSpec model.NetAddrSpec
@@ -161,11 +172,14 @@ func (mc *mieruClient) DialContext(ctx context.Context, addr net.Addr) (net.Conn
 		return nil, fmt.Errorf("unsupported network type %s", netAddrSpec.Network())
 	}
 
-	conn, err := mc.mux.DialContext(ctx)
+	conn, err := mux.DialContext(ctx)
 	if err != nil {
+		if errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
+			return nil, ErrClientIsNotRunning
+		}
 		return nil, err
 	}
-	if mc.config.Profile.GetHandshakeMode() == appctlpb.HandshakeMode_HANDSHAKE_NO_WAIT {
+	if profile.GetHandshakeMode() == appctlpb.HandshakeMode_HANDSHAKE_NO_WAIT {
 		req := &model.Request{}
 		if strings.HasPrefix(netAddrSpec.Network(), "tcp") {
 			req.Command = constant.Socks5ConnectCmd

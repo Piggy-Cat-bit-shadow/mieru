@@ -65,7 +65,7 @@ type Mux struct {
 	ctx                   context.Context    // mux master context
 	ctxCancelFunc         context.CancelFunc // function to cancel master context when mux is closed
 	mu                    sync.Mutex
-	serverUnderlayLoopWG  sync.WaitGroup
+	underlayLoopWG        sync.WaitGroup
 	cleaner               *time.Ticker
 
 	// ---- client only fields ----
@@ -378,7 +378,7 @@ func (m *Mux) Close() error {
 	// update the cache counters. The synchronous flush below is therefore the
 	// final publication for this Mux and is complete before Close returns.
 	<-m.maintenanceDone
-	m.serverUnderlayLoopWG.Wait()
+	m.underlayLoopWG.Wait()
 	if !m.isClient {
 		m.flushServerUserCacheMetrics()
 	}
@@ -411,6 +411,12 @@ func (m *Mux) Start() error {
 	}
 
 	m.mu.Lock()
+	select {
+	case <-m.done:
+		m.mu.Unlock()
+		return io.ErrClosedPipe
+	default:
+	}
 	m.used = true
 	var wg sync.WaitGroup
 	for _, p := range m.endpoints {
@@ -447,41 +453,49 @@ func (m *Mux) DialContext(ctx context.Context) (net.Conn, error) {
 		}
 	}
 
-	var err error
-	m.mu.Lock()
-	m.used = true
-	m.cleanUnderlay(true)
-	underlay := m.maybePickExistingUnderlay() // try to find a underlay for the session
-	m.mu.Unlock()
+	var underlay Underlay
+	for {
+		m.mu.Lock()
+		select {
+		case <-m.done:
+			m.mu.Unlock()
+			return nil, io.ErrClosedPipe
+		default:
+		}
+		m.used = true
+		m.cleanUnderlay(true)
+		underlay = m.maybePickExistingUnderlay() // try to find a underlay for the session
+		m.mu.Unlock()
+		if underlay == nil {
+			break
+		}
+		if underlay.Scheduler().IncPending() {
+			log.Debugf("Reusing existing underlay %v", underlay)
+			break
+		}
+		// This underlay was sealed or became disabled between the pick and the
+		// reservation. Look again against the current mux state instead of
+		// attaching to an underlay that refuses new sessions.
+		underlay = nil
+	}
 	if underlay == nil {
+		var err error
 		underlay, err = m.newUnderlay(ctx)
 		if err != nil {
 			return nil, err
 		}
 		log.Debugf("Created new underlay %v", underlay)
-	} else {
-		log.Debugf("Reusing existing underlay %v", underlay)
 	}
-
-	if ok := underlay.Scheduler().IncPending(); !ok {
-		// This underlay can't be used. Create a new one.
-		underlay, err = m.newUnderlay(ctx)
-		if err != nil {
-			return nil, err
-		}
-		log.Debugf("Created yet another new underlay %v", underlay)
-		underlay.Scheduler().IncPending()
-	}
-	defer func() {
-		underlay.Scheduler().DecPending()
-	}()
+	// Both paths leave exactly one pending reservation held for this dial.
+	defer underlay.Scheduler().DecPending()
 	var trafficPattern *appctlpb.TrafficPattern
 	if m.trafficPattern != nil {
 		trafficPattern = m.trafficPattern.Effective()
 	}
 	session := NewSession(mrand.Uint32(), true, underlay.MTU(), nil, trafficPattern)
 	if err := underlay.AddSession(session, nil); err != nil {
-		return nil, fmt.Errorf("AddSession() failed: %v", err)
+		_ = session.Close()
+		return nil, fmt.Errorf("AddSession() failed: %w", err)
 	}
 	return session, nil
 }
@@ -575,7 +589,7 @@ func (m *Mux) acceptUnderlayLoop(ctx context.Context, properties UnderlayPropert
 			select {
 			case <-m.done:
 				m.mu.Unlock()
-				underlay.Close()
+				discardUnderlay(underlay)
 				return
 			default:
 			}
@@ -643,7 +657,7 @@ func (m *Mux) acceptUnderlayLoop(ctx context.Context, properties UnderlayPropert
 		select {
 		case <-m.done:
 			m.mu.Unlock()
-			underlay.Close()
+			discardUnderlay(underlay)
 			return
 		default:
 		}
@@ -710,7 +724,11 @@ func (m *Mux) serverWrapTCPConn(rawConn net.Conn, mtu int, trafficPattern *appct
 	return underlay
 }
 
-// newUnderlay returns a new underlay.
+// newUnderlay creates, publishes and reserves a new underlay for the calling
+// dial. The dial and its setup run without holding mu so Close never waits for
+// an in-flight dial. Publication re-checks done under the lock: a dial that
+// finishes after Close is discarded instead of being appended to a dead mux.
+// On success one pending reservation is held for the caller.
 // This method MUST be called when NOT holding the mu lock.
 func (m *Mux) newUnderlay(ctx context.Context) (Underlay, error) {
 	var underlay Underlay
@@ -718,6 +736,12 @@ func (m *Mux) newUnderlay(ctx context.Context) (Underlay, error) {
 	var streamOptions StreamUnderlayOptions
 
 	m.mu.Lock()
+	select {
+	case <-m.done:
+		m.mu.Unlock()
+		return nil, io.ErrClosedPipe
+	default:
+	}
 	i := mrand.Intn(len(m.endpoints))
 	p := m.endpoints[i]
 	if m.trafficPattern != nil {
@@ -730,36 +754,42 @@ func (m *Mux) newUnderlay(ctx context.Context) (Underlay, error) {
 		streamOptions.Exclusive = true
 		streamOptions.ReceiveByteQuota = m.receiveByteQuota
 	}
+	username := m.username
+	password := m.password
+	dialer := m.dialer
+	packetDialer := m.packetDialer
+	resolver := m.resolver
+	clientDNSConfig := m.clientDNSConfig
 	m.mu.Unlock()
 
 	switch p.TransportProtocol() {
 	case common.StreamTransport:
-		block, err := cipher.BlockCipherFromPassword(m.password, false)
+		block, err := cipher.BlockCipherFromPassword(password, false)
 		if err != nil {
 			return nil, fmt.Errorf("cipher.BlockCipherFromPassword() failed: %v", err)
 		}
 		block.SetBlockContext(cipher.BlockContext{
-			UserName: m.username,
+			UserName: username,
 		})
 		if trafficPattern != nil {
 			block.SetNoncePattern(trafficPattern.GetNonce())
 		}
-		underlay, err = NewStreamUnderlay(ctx, m.dialer, m.resolver, m.clientDNSConfig, p.RemoteAddr().Network(), p.RemoteAddr().String(), p.MTU(), block, trafficPattern, streamOptions)
+		underlay, err = NewStreamUnderlay(ctx, dialer, resolver, clientDNSConfig, p.RemoteAddr().Network(), p.RemoteAddr().String(), p.MTU(), block, trafficPattern, streamOptions)
 		if err != nil {
 			return nil, fmt.Errorf("NewTCPUnderlay() failed: %v", err)
 		}
 	case common.PacketTransport:
-		block, err := cipher.BlockCipherFromPassword(m.password, true)
+		block, err := cipher.BlockCipherFromPassword(password, true)
 		if err != nil {
 			return nil, fmt.Errorf("cipher.BlockCipherFromPassword() failed: %v", err)
 		}
 		block.SetBlockContext(cipher.BlockContext{
-			UserName: m.username,
+			UserName: username,
 		})
 		if trafficPattern != nil {
 			block.SetNoncePattern(trafficPattern.GetNonce())
 		}
-		underlay, err = NewPacketUnderlay(ctx, m.packetDialer, m.resolver, p.RemoteAddr().Network(), p.RemoteAddr().String(), p.MTU(), block, trafficPattern)
+		underlay, err = NewPacketUnderlay(ctx, packetDialer, resolver, p.RemoteAddr().Network(), p.RemoteAddr().String(), p.MTU(), block, trafficPattern)
 		if err != nil {
 			return nil, fmt.Errorf("NewUDPUnderlay() failed: %v", err)
 		}
@@ -767,16 +797,49 @@ func (m *Mux) newUnderlay(ctx context.Context) (Underlay, error) {
 		return nil, fmt.Errorf("unsupport transport protocol %v", p.TransportProtocol())
 	}
 
-	m.mu.Lock()
-	m.underlays = append(m.underlays, underlay)
-	m.mu.Unlock()
+	// Count the attempt before publication so a rejected (closed) underlay's
+	// Close balances UnderlayCurrEstablished like an active one.
 	UnderlayActiveOpens.Add(1)
 	currEst := UnderlayCurrEstablished.Add(1)
 	maxConn := UnderlayMaxConn.Load()
 	if currEst > maxConn {
 		UnderlayMaxConn.Store(currEst)
 	}
+
+	m.mu.Lock()
+	select {
+	case <-m.done:
+		m.mu.Unlock()
+		discardUnderlay(underlay)
+		return nil, io.ErrClosedPipe
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		discardUnderlay(underlay)
+		return nil, err
+	}
+	// Reserve while still holding mu: the periodic cleaner and
+	// CloseIdleUnderlays take the same lock, so neither can see this fresh
+	// underlay as idle and seal it before this dial owns a pending slot.
+	if !underlay.Scheduler().IncPending() {
+		m.mu.Unlock()
+		discardUnderlay(underlay)
+		return nil, fmt.Errorf("new underlay scheduler is disabled")
+	}
+	m.underlays = append(m.underlays, underlay)
+	m.startClientUnderlayEventLoop(underlay)
+	m.mu.Unlock()
+	return underlay, nil
+}
+
+// startClientUnderlayEventLoop registers and starts a client underlay event
+// loop. The caller must hold m.mu and must have verified that m.done is still
+// open, so WaitGroup.Add is ordered before Close's Wait.
+func (m *Mux) startClientUnderlayEventLoop(underlay Underlay) {
+	m.underlayLoopWG.Add(1)
 	go func() {
+		defer m.underlayLoopWG.Done()
 		// This is a long running loop, detach from client dial context.
 		err := underlay.RunEventLoop(context.Background())
 		if err != nil && !stderror.IsEOF(err) && !stderror.IsClosed(err) {
@@ -784,16 +847,31 @@ func (m *Mux) newUnderlay(ctx context.Context) (Underlay, error) {
 		}
 		underlay.Close()
 	}()
-	return underlay, nil
+}
+
+// discardUnderlay releases an underlay that was created but never published,
+// or whose registration lost a race with shutdown.
+//
+// Underlay.Close alone only wakes a running event loop; the raw transport is
+// closed by RunEventLoop's deferred close. A fresh underlay has no loop yet,
+// so running it once after Close (which immediately observes done) reaches the
+// transport close without touching the Mux.
+func discardUnderlay(underlay Underlay) {
+	if underlay == nil {
+		return
+	}
+	_ = underlay.Close()
+	_ = underlay.RunEventLoop(context.Background())
+	_ = underlay.Close()
 }
 
 // startServerUnderlayEventLoop registers and starts a server underlay event
 // loop. The caller must hold m.mu and must verify that m.done is still open
 // first. This keeps WaitGroup.Add ordered before the shutdown Wait.
 func (m *Mux) startServerUnderlayEventLoop(ctx context.Context, underlay Underlay) {
-	m.serverUnderlayLoopWG.Add(1)
+	m.underlayLoopWG.Add(1)
 	go func() {
-		defer m.serverUnderlayLoopWG.Done()
+		defer m.underlayLoopWG.Done()
 		err := underlay.RunEventLoop(ctx)
 		if err != nil && !stderror.IsEOF(err) && !stderror.IsClosed(err) {
 			log.Debugf("%v RunEventLoop(): %v", underlay, err)
