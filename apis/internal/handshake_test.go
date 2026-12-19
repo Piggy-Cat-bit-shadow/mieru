@@ -184,6 +184,57 @@ func TestPostDialHandshakeRequestWriteIsBoundedByCallerDeadline(t *testing.T) {
 	}
 }
 
+// laggingDeadlineContext has the one property a standard context can show
+// during the small window between its deadline passing and the timer
+// goroutine running: Deadline is already reached while Err still reports nil.
+type laggingDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c *laggingDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *laggingDeadlineContext) Err() error                  { return nil }
+
+// A caller deadline is the reason for the failed I/O even when the socket
+// deadline fires before context.Err() observes the timer. Both stages must
+// still report context.DeadlineExceeded rather than a bare i/o timeout.
+func TestPostDialHandshakeAttributesDeadlineWhenContextErrLags(t *testing.T) {
+	testCases := []struct {
+		name      string
+		readStage bool
+		wantStage string
+	}{
+		{name: "request write", wantStage: "failed to write socks5 connection request"},
+		{name: "response read", readStage: true, wantStage: "failed to read socks5 connection response"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			ctx := &laggingDeadlineContext{
+				Context:  context.Background(),
+				deadline: time.Now().Add(50 * time.Millisecond),
+			}
+			if testCase.readStage {
+				go fakeHandshakeServer(t, serverConn, false, nil)
+			} else {
+				defer serverConn.Close()
+			}
+
+			err, _ := runPostDialHandshakeWithWatchdog(t, ctx, clientConn)
+			if err == nil {
+				t.Fatal("PostDialHandshake() succeeded with an expired caller deadline")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("PostDialHandshake() error = %v, want context.DeadlineExceeded", err)
+			}
+			if !strings.Contains(err.Error(), testCase.wantStage) {
+				t.Fatalf("PostDialHandshake() error = %v, want stage %q", err, testCase.wantStage)
+			}
+		})
+	}
+}
+
 // A completed handshake must leave no deadline behind: the caller's context may
 // expire afterwards (normal for a setup context), and the connection must keep
 // working.

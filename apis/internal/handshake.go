@@ -115,6 +115,14 @@ func withContextError(err error, ctx context.Context) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return errors.Join(err, ctxErr)
 	}
+	// A standard Context arms its deadline timer asynchronously: the socket
+	// deadline we installed from Deadline() can expire a few microseconds
+	// before Err() starts reporting context.DeadlineExceeded. The deadline
+	// itself is already reached, so attribute the failure to the caller here
+	// instead of returning a bare i/o timeout.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return errors.Join(err, context.DeadlineExceeded)
+	}
 	return err
 }
 
