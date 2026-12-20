@@ -1373,7 +1373,13 @@ func (s *Session) inputData(seg *segment) error {
 					break
 				}
 				ackProgress = true
-				s.rttStat.UpdateRTT(time.Duration(s.clock.Now().UnixMicro()-seg2.txTime) * time.Microsecond)
+				if seg2.txCount == 1 {
+					// Karn's algorithm: an ACK for a retransmitted segment is
+					// ambiguous (original or retransmission), so it must not
+					// become an RTT sample. txCount is 1 only for an original
+					// transmission.
+					s.rttStat.UpdateRTT(time.Duration(s.clock.Now().UnixMicro()-seg2.txTime) * time.Microsecond)
+				}
 				s.cubicSendAlgorithm.OnAck()
 			}
 			prevWindow := s.remoteWindowSize.Swap(uint32(das.windowSize))
@@ -1566,7 +1572,10 @@ func (s *Session) inputAck(seg *segment) error {
 				break
 			}
 			ackProgress = true
-			s.rttStat.UpdateRTT(time.Duration(s.clock.Now().UnixMicro()-seg2.txTime) * time.Microsecond)
+			if seg2.txCount == 1 {
+				// Karn's algorithm: ignore samples from retransmitted segments.
+				s.rttStat.UpdateRTT(time.Duration(s.clock.Now().UnixMicro()-seg2.txTime) * time.Microsecond)
+			}
 			s.cubicSendAlgorithm.OnAck()
 		}
 		prevWindow := s.remoteWindowSize.Swap(uint32(das.windowSize))
@@ -2054,7 +2063,7 @@ func (s *Session) runOutputOncePacket() {
 					iter.ackCount = 0
 					iter.txCount++
 					iter.txTime = now
-					iter.txTimeout = mathext.Min(s.rttStat.RTO()*time.Duration(math.Pow(txTimeoutBackOff, float64(iter.txCount))), maxBackOffDuration)
+					iter.txTimeout = packetTxTimeout(s.rttStat.RTO(), iter.txCount)
 					if err := s.output(iter, s.RemoteAddr()); err != nil {
 						err = fmt.Errorf("output() failed: %w", err)
 						log.Debugf("%v %v", s, err)
@@ -2094,7 +2103,7 @@ func (s *Session) runOutputOncePacket() {
 				iter.ackCount = 0
 				iter.txCount++
 				iter.txTime = now
-				iter.txTimeout = mathext.Min(s.rttStat.RTO()*time.Duration(math.Pow(txTimeoutBackOff, float64(iter.txCount))), maxBackOffDuration)
+				iter.txTimeout = packetTxTimeout(s.rttStat.RTO(), iter.txCount)
 				if isDataAckProtocol(iter.metadata.Protocol()) {
 					das, _ := toDataAckStruct(iter.metadata)
 					das.unAckSeq = s.nextRecv.Load()
