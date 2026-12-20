@@ -61,6 +61,11 @@ type baseUnderlay struct {
 	sessionMap     sync.Map      // Map<sessionID, *Session>
 	readySessions  chan *Session // sessions that completed handshake and ready for consume
 	trafficPattern *appctlpb.TrafficPattern
+	// allowLegacyPacketNonce permits the shared metadata/payload AEAD nonce
+	// for packet sessions that did not negotiate the separate-nonce
+	// capability. Mux sets this to false by default; standalone test
+	// underlays retain the legacy-compatible default.
+	allowLegacyPacketNonce bool
 
 	sendMutex  sync.Mutex // protect writing data to the connection
 	closeMutex sync.Mutex // protect closing the connection
@@ -84,12 +89,13 @@ type receiveQuotaSetter interface {
 
 func newBaseUnderlay(isClient bool, mtu int, trafficPattern *appctlpb.TrafficPattern) *baseUnderlay {
 	return &baseUnderlay{
-		isClient:       isClient,
-		mtu:            mtu,
-		done:           make(chan struct{}),
-		readySessions:  make(chan *Session, sessionChanCapacity),
-		trafficPattern: trafficPattern,
-		scheduler:      &ScheduleController{},
+		isClient:               isClient,
+		mtu:                    mtu,
+		done:                   make(chan struct{}),
+		readySessions:          make(chan *Session, sessionChanCapacity),
+		trafficPattern:         trafficPattern,
+		allowLegacyPacketNonce: true,
+		scheduler:              &ScheduleController{},
 	}
 }
 

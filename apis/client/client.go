@@ -108,6 +108,7 @@ func (mc *mieruClient) Start() error {
 	if err != nil {
 		return err
 	}
+	mux.SetAllowInsecureLegacyPacketNonce(mc.config.AllowInsecureLegacyPacketNonce)
 	mux.SetReceiveByteQuota(mc.config.ReceiveByteQuota)
 	mc.mux = mux
 	mc.running.Store(true)

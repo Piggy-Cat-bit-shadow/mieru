@@ -95,6 +95,7 @@ func (ms *mieruServer) Start() error {
 		return err
 	}
 	ms.mux = protocol.NewMux(false)
+	ms.mux.SetAllowInsecureLegacyPacketNonce(ms.config.AllowInsecureLegacyPacketNonce)
 	if ms.config.StreamListenerFactory != nil {
 		ms.mux.SetStreamListenerFactory(ms.config.StreamListenerFactory)
 	}

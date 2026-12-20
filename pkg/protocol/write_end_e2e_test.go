@@ -58,7 +58,7 @@ func newWriteEndE2ETest(t *testing.T, transport common.TransportProtocol, multip
 		clientProperties = NewUnderlayProperties(1400, transport, nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port})
 	}
 
-	serverMux := NewMux(false).
+	serverMux := newInsecureLegacyPacketMuxForTest(false).
 		SetServerUsers(users).
 		SetEndpoints([]UnderlayProperties{serverProperties})
 	if err := serverMux.Start(); err != nil {
@@ -68,7 +68,7 @@ func newWriteEndE2ETest(t *testing.T, transport common.TransportProtocol, multip
 	// first dial away from the window where the OS backlog is not established.
 	time.Sleep(100 * time.Millisecond)
 
-	clientMux := NewMux(true).
+	clientMux := newInsecureLegacyPacketMuxForTest(true).
 		SetClientUserNamePassword("xiaochitang", cipher.HashPassword([]byte("kuiranbudong"), []byte("xiaochitang"))).
 		SetClientMultiplexFactor(multiplexFactor).
 		SetEndpoints([]UnderlayProperties{clientProperties})

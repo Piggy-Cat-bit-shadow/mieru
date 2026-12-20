@@ -577,7 +577,24 @@ func (u *PacketUnderlay) readOneSegment() (*segment, net.Addr, error) {
 				log.Debugf("%v Unmarshal() to sessionStruct failed: %v", u, err)
 				continue
 			}
-			seg, err = u.parseSessionSegment(ss, nonce, b[packetNonHeaderPosition:], blockCipher)
+			peerHasPayloadNonce := u.peerSupportsPacketPayloadNonce(ss.sessionID)
+			if !u.allowLegacyPacketNonce {
+				if !u.isClient && ss.Protocol() == openSessionRequest {
+					if ss.flags&sessionFlagPacketPayloadNonceCapable == 0 {
+						log.Debugf("%v dropped legacy packet open request from %v: peer lacks separate payload nonce capability", u, addr)
+						continue
+					}
+					if ss.payloadLen != 0 {
+						log.Debugf("%v dropped packet open request from %v: capable client piggybacked %d legacy payload bytes", u, addr, ss.payloadLen)
+						continue
+					}
+				}
+				if ss.payloadLen > 0 && !peerHasPayloadNonce {
+					log.Debugf("%v dropped packet session frame from %v: payload requires negotiated separate nonce", u, addr)
+					continue
+				}
+			}
+			seg, err = u.parseSessionSegment(ss, nonce, b[packetNonHeaderPosition:], blockCipher, peerHasPayloadNonce)
 			if err != nil {
 				log.Debugf("%v parseSessionSegment() failed: %v", u, err)
 				continue
@@ -606,7 +623,12 @@ func (u *PacketUnderlay) readOneSegment() (*segment, net.Addr, error) {
 				log.Debugf("%v Unmarshal() to dataAckStruct failed: %v", u, err)
 				continue
 			}
-			seg, err = u.parseDataAckSegment(das, nonce, b[packetNonHeaderPosition:], blockCipher)
+			peerHasPayloadNonce := u.peerSupportsPacketPayloadNonce(das.sessionID)
+			if !u.allowLegacyPacketNonce && das.payloadLen > 0 && !peerHasPayloadNonce {
+				log.Debugf("%v dropped packet data from %v: payload requires negotiated separate nonce", u, addr)
+				continue
+			}
+			seg, err = u.parseDataAckSegment(das, nonce, b[packetNonHeaderPosition:], blockCipher, peerHasPayloadNonce)
 			if err != nil {
 				log.Debugf("%v parseDataAckSegment() failed: %v", u, err)
 				continue
@@ -629,7 +651,37 @@ func (u *PacketUnderlay) readOneSegment() (*segment, net.Addr, error) {
 	}
 }
 
-func (u *PacketUnderlay) parseSessionSegment(ss *sessionStruct, nonce, remaining []byte, blockCipher cipher.BlockCipher) (*segment, error) {
+// derivePacketPayloadNonce returns a distinct AEAD nonce for the payload of a
+// UDP packet. Metadata uses the transmitted nonce; the payload uses the next
+// 24-byte serial value (with carry), so the two Seal operations never reuse a
+// nonce. The mapping is bijective, and each datagram's metadata nonce is
+// already generated fresh from crypto/rand.
+func derivePacketPayloadNonce(metadataNonce []byte) []byte {
+	nonce := append([]byte(nil), metadataNonce...)
+	for i := len(nonce) - 1; i >= 0; i-- {
+		nonce[i]++
+		if nonce[i] != 0 {
+			break
+		}
+	}
+	return nonce
+}
+
+// peerSupportsPacketPayloadNonce reports whether the existing session with
+// this ID advertised the packet payload-nonce capability. A brand-new server
+// session is not in sessionMap while its open request is parsed, which is
+// intentional: new clients never piggyback payload on that packet, and old
+// clients that do use the legacy shared nonce.
+func (u *PacketUnderlay) peerSupportsPacketPayloadNonce(sessionID uint32) bool {
+	v, ok := u.sessionMap.Load(sessionID)
+	if !ok {
+		return false
+	}
+	s, ok := v.(*Session)
+	return ok && s.transportProtocol == common.PacketTransport && s.peerPayloadNonceCapable.Load()
+}
+
+func (u *PacketUnderlay) parseSessionSegment(ss *sessionStruct, nonce, remaining []byte, blockCipher cipher.BlockCipher, payloadNonceDerived bool) (*segment, error) {
 	var decryptedPayload []byte
 	var err error
 
@@ -645,7 +697,11 @@ func (u *PacketUnderlay) parseSessionSegment(ss *sessionStruct, nonce, remaining
 			}
 		}
 		encryptedPayload := remaining[:ss.payloadLen+cipher.DefaultOverhead]
-		decryptedPayload, err = blockCipher.DecryptWithNonce(encryptedPayload, nonce)
+		payloadNonce := nonce
+		if payloadNonceDerived {
+			payloadNonce = derivePacketPayloadNonce(nonce)
+		}
+		decryptedPayload, err = blockCipher.DecryptWithNonce(encryptedPayload, payloadNonce)
 		if u.isClient {
 			cipher.ClientDirectDecrypt.Add(1)
 		} else {
@@ -675,7 +731,7 @@ func (u *PacketUnderlay) parseSessionSegment(ss *sessionStruct, nonce, remaining
 	}, nil
 }
 
-func (u *PacketUnderlay) parseDataAckSegment(das *dataAckStruct, nonce, remaining []byte, blockCipher cipher.BlockCipher) (*segment, error) {
+func (u *PacketUnderlay) parseDataAckSegment(das *dataAckStruct, nonce, remaining []byte, blockCipher cipher.BlockCipher, payloadNonceDerived bool) (*segment, error) {
 	var decryptedPayload []byte
 	var err error
 
@@ -712,7 +768,11 @@ func (u *PacketUnderlay) parseDataAckSegment(das *dataAckStruct, nonce, remainin
 				return nil, fmt.Errorf("decode low entropy payload failed: %w", err)
 			}
 		}
-		decryptedPayload, err = blockCipher.DecryptWithNonce(encryptedPayload, nonce)
+		payloadNonce := nonce
+		if payloadNonceDerived {
+			payloadNonce = derivePacketPayloadNonce(nonce)
+		}
+		decryptedPayload, err = blockCipher.DecryptWithNonce(encryptedPayload, payloadNonce)
 		if u.isClient {
 			cipher.ClientDirectDecrypt.Add(1)
 		} else {
@@ -806,9 +866,13 @@ func (u *PacketUnderlay) writeOneSegment(seg *segment, addr net.Addr) error {
 			return fmt.Errorf("Encrypt() failed: %w", err)
 		}
 		nonce := dataToSend[:blockCipher.NonceSize()]
+		payloadNonce := nonce
+		if seg.packetPayloadNonceDerived.Load() {
+			payloadNonce = derivePacketPayloadNonce(nonce)
+		}
 		offset := encryptedMetadataLen
 		if len(seg.payload) > 0 {
-			if err := blockCipher.EncryptWithNonce(dataToSend[offset:offset], nonce, seg.payload); err != nil {
+			if err := blockCipher.EncryptWithNonce(dataToSend[offset:offset], payloadNonce, seg.payload); err != nil {
 				return fmt.Errorf("EncryptWithNonce() failed: %w", err)
 			}
 			offset += encryptedPayloadLen
@@ -861,10 +925,14 @@ func (u *PacketUnderlay) writeOneSegment(seg *segment, addr net.Addr) error {
 			return fmt.Errorf("Encrypt() failed: %w", err)
 		}
 		nonce := dataToSend[:blockCipher.NonceSize()]
+		payloadNonce := nonce
+		if seg.packetPayloadNonceDerived.Load() {
+			payloadNonce = derivePacketPayloadNonce(nonce)
+		}
 		offset := encryptedMetadataLen
 		offset += copy(dataToSend[offset:], padding1)
 		if len(seg.payload) > 0 {
-			if err := blockCipher.EncryptWithNonce(dataToSend[offset:offset], nonce, seg.payload); err != nil {
+			if err := blockCipher.EncryptWithNonce(dataToSend[offset:offset], payloadNonce, seg.payload); err != nil {
 				return fmt.Errorf("EncryptWithNonce() failed: %w", err)
 			}
 			if lowEntropy {

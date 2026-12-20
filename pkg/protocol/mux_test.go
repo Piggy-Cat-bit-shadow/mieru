@@ -70,7 +70,7 @@ func TestUpdateEndpointsListenerFailure(t *testing.T) {
 			original := properties("127.0.0.1")
 			added := properties("0.0.0.0")
 			blocked := NewUnderlayProperties(1400, original.TransportProtocol(), occupiedAddr, nil)
-			mux := NewMux(false).SetServerUsers(users).SetEndpoints([]UnderlayProperties{original})
+			mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(users).SetEndpoints([]UnderlayProperties{original})
 			t.Cleanup(func() { mux.Close() })
 			if err := mux.Start(); err != nil {
 				t.Fatal(err)
@@ -105,7 +105,7 @@ func TestUpdateEndpointsListenerFailure(t *testing.T) {
 }
 
 func runClient(t *testing.T, properties UnderlayProperties, username, password []byte, concurrent int) {
-	clientMux := NewMux(true).
+	clientMux := newInsecureLegacyPacketMuxForTest(true).
 		SetClientUserNamePassword(string(username), cipher.HashPassword(password, username)).
 		SetClientMultiplexFactor(2).
 		SetEndpoints([]UnderlayProperties{properties})
@@ -163,7 +163,7 @@ func TestIPv4TCPUnderlay(t *testing.T) {
 		t.Fatalf("common.UnusedTCPPort() failed: %v", err)
 	}
 	serverProperties := NewUnderlayProperties(1400, common.StreamTransport, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}, nil)
-	serverMux := NewMux(false).
+	serverMux := newInsecureLegacyPacketMuxForTest(false).
 		SetServerUsers(users).
 		SetEndpoints([]UnderlayProperties{serverProperties})
 	testServer := testtool.NewTestHelperServer()
@@ -195,7 +195,7 @@ func TestIPv6TCPUnderlay(t *testing.T) {
 		t.Fatalf("common.UnusedTCPPort() failed: %v", err)
 	}
 	serverProperties := NewUnderlayProperties(1400, common.StreamTransport, &net.TCPAddr{IP: net.ParseIP("::1"), Port: port}, nil)
-	serverMux := NewMux(false).
+	serverMux := newInsecureLegacyPacketMuxForTest(false).
 		SetServerUsers(users).
 		SetEndpoints([]UnderlayProperties{serverProperties})
 	testServer := testtool.NewTestHelperServer()
@@ -227,7 +227,7 @@ func TestIPv4UDPUnderlay(t *testing.T) {
 		t.Fatalf("common.UnusedUDPPort() failed: %v", err)
 	}
 	serverProperties := NewUnderlayProperties(1400, common.PacketTransport, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}, nil)
-	serverMux := NewMux(false).
+	serverMux := newInsecureLegacyPacketMuxForTest(false).
 		SetServerUsers(users).
 		SetEndpoints([]UnderlayProperties{serverProperties})
 	testServer := testtool.NewTestHelperServer()
@@ -259,7 +259,7 @@ func TestIPv6UDPUnderlay(t *testing.T) {
 		t.Fatalf("common.UnusedUDPPort() failed: %v", err)
 	}
 	serverProperties := NewUnderlayProperties(1400, common.PacketTransport, &net.UDPAddr{IP: net.ParseIP("::1"), Port: port}, nil)
-	serverMux := NewMux(false).
+	serverMux := newInsecureLegacyPacketMuxForTest(false).
 		SetServerUsers(users).
 		SetEndpoints([]UnderlayProperties{serverProperties})
 	testServer := testtool.NewTestHelperServer()
@@ -295,7 +295,7 @@ func TestMuxStartReturnsListenerError(t *testing.T) {
 	}
 
 	serverProperties := NewUnderlayProperties(1400, common.StreamTransport, tcpAddr, nil)
-	serverMux := NewMux(false).
+	serverMux := newInsecureLegacyPacketMuxForTest(false).
 		SetServerUsers(users).
 		SetEndpoints([]UnderlayProperties{serverProperties})
 
@@ -352,7 +352,7 @@ func TestNewEndpointsReturnsOnlyAdditions(t *testing.T) {
 		},
 	}
 
-	mux := NewMux(false)
+	mux := newInsecureLegacyPacketMuxForTest(false)
 	for _, tc := range cases {
 		ep := mux.newEndpoints(tc.old, tc.new)
 		if !reflect.DeepEqual(ep, tc.res) {

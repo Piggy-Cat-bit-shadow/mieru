@@ -56,17 +56,21 @@ type Mux struct {
 	streamListenerFactory apicommon.StreamListenerFactory
 	packetListenerFactory apicommon.PacketListenerFactory
 	trafficPattern        *trafficpattern.Config
-	chAccept              chan net.Conn
-	acceptErr             *muxAcceptErr
-	used                  bool
-	done                  chan struct{}
-	closeDone             chan struct{}
-	maintenanceDone       chan struct{}
-	ctx                   context.Context    // mux master context
-	ctxCancelFunc         context.CancelFunc // function to cancel master context when mux is closed
-	mu                    sync.Mutex
-	underlayLoopWG        sync.WaitGroup
-	cleaner               *time.Ticker
+	// allowLegacyPacketNonce opts into the insecure shared metadata/payload
+	// UDP AEAD nonce for peers without the payload-nonce capability. The
+	// default is fail-closed; this may only be changed before the mux starts.
+	allowLegacyPacketNonce bool
+	chAccept               chan net.Conn
+	acceptErr              *muxAcceptErr
+	used                   bool
+	done                   chan struct{}
+	closeDone              chan struct{}
+	maintenanceDone        chan struct{}
+	ctx                    context.Context    // mux master context
+	ctxCancelFunc          context.CancelFunc // function to cancel master context when mux is closed
+	mu                     sync.Mutex
+	underlayLoopWG         sync.WaitGroup
+	cleaner                *time.Ticker
 
 	// ---- client only fields ----
 	username        string
@@ -166,6 +170,18 @@ func (m *Mux) UpdateEndpoints(endpoints []UnderlayProperties) error {
 		return nil
 	}
 	new := m.newEndpoints(m.endpoints, endpoints)
+	var skipped []error
+	if !m.allowLegacyPacketNonce {
+		allowed := make([]UnderlayProperties, 0, len(new))
+		for _, p := range new {
+			if p.TransportProtocol() == common.PacketTransport {
+				skipped = append(skipped, fmt.Errorf("Mieru UDP packet transport is disabled by default; use TCP or explicitly enable insecure legacy packet transport"))
+				continue
+			}
+			allowed = append(allowed, p)
+		}
+		new = allowed
+	}
 	var wg sync.WaitGroup
 	results := make([]*muxAcceptErr, len(new))
 	for i, p := range new {
@@ -174,7 +190,7 @@ func (m *Mux) UpdateEndpoints(endpoints []UnderlayProperties) error {
 		go m.acceptUnderlayLoop(m.ctx, p, &wg, results[i])
 	}
 	wg.Wait()
-	var errs []error
+	errs := skipped
 	for i, result := range results {
 		if err := result.get(); err != nil {
 			errs = append(errs, err)
@@ -246,6 +262,29 @@ func (m *Mux) SetTrafficPattern(trafficPattern *trafficpattern.Config) *Mux {
 	defer m.mu.Unlock()
 	m.trafficPattern = trafficPattern
 	log.Infof("Mux traffic pattern has been updated")
+	return m
+}
+
+// SetAllowInsecureLegacyPacketNonce opts a packet transport into the legacy
+// shared metadata/payload AEAD nonce when the peer does not advertise the
+// payload-nonce capability.
+//
+// The legacy form reuses one AEAD key and nonce for two seals in each UDP
+// datagram, leaking the payload keystream and enabling Poly1305 key recovery.
+// This option exists only for explicit compatibility with peers that have not
+// been upgraded. It must be set before the mux is used and logs a warning.
+func (m *Mux) SetAllowInsecureLegacyPacketNonce(allow bool) *Mux {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.used {
+		panic("Can't set legacy packet nonce compatibility after mux is used")
+	}
+	m.allowLegacyPacketNonce = allow
+	if allow {
+		log.Warnf("Mux is configured to allow INSECURE legacy packet metadata/payload AEAD nonce reuse; upgrade the peer to avoid payload keystream leakage")
+	} else {
+		log.Infof("Mux packet payload-nonce compatibility is secure (legacy peers are rejected)")
+	}
 	return m
 }
 
@@ -404,10 +443,19 @@ func (m *Mux) Start() error {
 	if len(m.endpoints) == 0 {
 		return fmt.Errorf("no server listening endpoint found")
 	}
+	enabledEndpoints := make([]UnderlayProperties, 0, len(m.endpoints))
 	for _, p := range m.endpoints {
+		if p.TransportProtocol() == common.PacketTransport && !m.allowLegacyPacketNonce {
+			log.Warnf("Skipping Mieru UDP packet listening endpoint %v: packet transport is disabled by default (TCP remains available; explicit insecure legacy opt-in is required for UDP)", p)
+			continue
+		}
 		if common.IsNilNetAddr(p.LocalAddr()) {
 			return fmt.Errorf("endpoint local address is not set")
 		}
+		enabledEndpoints = append(enabledEndpoints, p)
+	}
+	if len(enabledEndpoints) == 0 {
+		return fmt.Errorf("no enabled server listening endpoint found: Mieru UDP packet transport is disabled by default; use TCP or explicitly enable insecure legacy packet transport")
 	}
 
 	m.mu.Lock()
@@ -419,7 +467,7 @@ func (m *Mux) Start() error {
 	}
 	m.used = true
 	var wg sync.WaitGroup
-	for _, p := range m.endpoints {
+	for _, p := range enabledEndpoints {
 		wg.Add(1)
 		go m.acceptUnderlayLoop(m.ctx, p, &wg, m.acceptErr)
 	}
@@ -646,6 +694,7 @@ func (m *Mux) acceptUnderlayLoop(ctx context.Context, properties UnderlayPropert
 			sessionCleanTicker: time.NewTicker(sessionCleanInterval),
 			serverUsers:        &m.serverUsers,
 		}
+		underlay.allowLegacyPacketNonce = m.allowLegacyPacketNonce
 		log.Infof("Created new server underlay %v", underlay)
 		UnderlayPassiveOpens.Add(1)
 		currEst := UnderlayCurrEstablished.Add(1)
@@ -742,8 +791,22 @@ func (m *Mux) newUnderlay(ctx context.Context) (Underlay, error) {
 		return nil, io.ErrClosedPipe
 	default:
 	}
-	i := mrand.Intn(len(m.endpoints))
-	p := m.endpoints[i]
+	endpoints := m.endpoints
+	if !m.allowLegacyPacketNonce {
+		enabled := make([]UnderlayProperties, 0, len(endpoints))
+		for _, ep := range endpoints {
+			if ep.TransportProtocol() != common.PacketTransport {
+				enabled = append(enabled, ep)
+			}
+		}
+		if len(enabled) == 0 {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("no enabled Mieru endpoint: UDP packet transport is disabled by default; use TCP or explicitly enable insecure legacy packet transport")
+		}
+		endpoints = enabled
+	}
+	i := mrand.Intn(len(endpoints))
+	p := endpoints[i]
 	if m.trafficPattern != nil {
 		trafficPattern = m.trafficPattern.Effective()
 	}
@@ -756,6 +819,7 @@ func (m *Mux) newUnderlay(ctx context.Context) (Underlay, error) {
 	}
 	username := m.username
 	password := m.password
+	allowLegacyPacketNonce := m.allowLegacyPacketNonce
 	dialer := m.dialer
 	packetDialer := m.packetDialer
 	resolver := m.resolver
@@ -792,6 +856,9 @@ func (m *Mux) newUnderlay(ctx context.Context) (Underlay, error) {
 		underlay, err = NewPacketUnderlay(ctx, packetDialer, resolver, p.RemoteAddr().Network(), p.RemoteAddr().String(), p.MTU(), block, trafficPattern)
 		if err != nil {
 			return nil, fmt.Errorf("NewUDPUnderlay() failed: %v", err)
+		}
+		if pu, ok := underlay.(*PacketUnderlay); ok {
+			pu.allowLegacyPacketNonce = allowLegacyPacketNonce
 		}
 	default:
 		return nil, fmt.Errorf("unsupport transport protocol %v", p.TransportProtocol())

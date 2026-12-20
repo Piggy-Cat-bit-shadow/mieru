@@ -124,6 +124,16 @@ type ClientConfig struct {
 	// protocol.DefaultReceiveByteQuota is the value recommended for a
 	// memory-bounded client.
 	ReceiveByteQuota int64
+
+	// AllowInsecureLegacyPacketNonce opts into the legacy UDP packet
+	// metadata/payload AEAD nonce reuse when the server does not advertise
+	// the separate-payload-nonce capability.
+	//
+	// The default is false: a new client rejects such a legacy UDP peer
+	// rather than using the vulnerable shared nonce. Enabling this is
+	// insecure (it exposes payload keystream and authenticator key reuse)
+	// and exists only for explicit compatibility with an unupgraded peer.
+	AllowInsecureLegacyPacketNonce bool
 }
 
 // NewClient creates a blank mieru client with no client config.

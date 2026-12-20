@@ -90,6 +90,12 @@ const (
 	// write-end data frame (dataFlagWriteEnd) and will turn one received from
 	// the peer into io.EOF on Read, without closing the reverse direction.
 	sessionFlagWriteEndCapable uint8 = 1 << 0
+	// sessionFlagPacketPayloadNonceCapable advertises that the sender uses
+	// distinct AEAD nonces for the metadata and payload of a UDP packet (or,
+	// for the receiver, can decrypt that form). It is only advertised on the
+	// packet transport; peers that predate it ignore the reserved flag and
+	// continue to use the legacy shared-nonce form.
+	sessionFlagPacketPayloadNonceCapable uint8 = 1 << 1
 )
 
 // Flags carried in byte 1 of a non-low-entropy dataAckStruct.

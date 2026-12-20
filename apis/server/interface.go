@@ -91,6 +91,16 @@ type ServerConfig struct {
 	//
 	// If this field is not set, a default packet listener factory is used.
 	PacketListenerFactory apicommon.PacketListenerFactory
+
+	// AllowInsecureLegacyPacketNonce opts into the legacy UDP packet
+	// metadata/payload AEAD nonce reuse for clients that do not advertise
+	// the separate-payload-nonce capability.
+	//
+	// The default is false: a new server rejects such a legacy UDP client
+	// instead of using the vulnerable shared nonce. Enabling this is
+	// insecure (it exposes payload keystream and authenticator key reuse)
+	// and exists only for explicit compatibility with an unupgraded peer.
+	AllowInsecureLegacyPacketNonce bool
 }
 
 // NewServer creates a blank mieru server with no server config.

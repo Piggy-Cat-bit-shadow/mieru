@@ -129,6 +129,13 @@ var (
 	// session's write deadline, if earlier). Nothing was sent and the session
 	// is untouched.
 	ErrWriteEndTimeout = fmt.Errorf("timeout waiting for the peer to negotiate the write direction")
+
+	// ErrLegacyPacketNonceUnsupported is returned when a secure packet
+	// client receives an open session response from a peer that did not
+	// advertise separate metadata/payload AEAD nonces. Using that peer would
+	// reuse a nonce and leak payload keystream, so the session is closed
+	// instead of silently downgrading.
+	ErrLegacyPacketNonceUnsupported = fmt.Errorf("peer does not support separate packet metadata and payload AEAD nonces")
 )
 
 type sessionState int32
@@ -208,6 +215,10 @@ type Session struct {
 	// peerWriteEndCapable records that the peer advertised support for the
 	// write-end frame in its open session message.
 	peerWriteEndCapable atomic.Bool
+	// peerPayloadNonceCapable records that the peer advertised support for a
+	// separate payload nonce in its packet open session message. Both peers
+	// must advertise it before a packet payload uses the derived nonce.
+	peerPayloadNonceCapable atomic.Bool
 	// peerCapabilityKnown is closed once the peer's open session message has
 	// been processed, whether or not it advertised the capability.
 	peerCapabilityKnown chan struct{}
@@ -710,7 +721,7 @@ func (s *Session) Write(b []byte) (n int, err error) {
 			metadata: &sessionStruct{
 				baseStruct: baseStruct{
 					protocol: uint8(openSessionRequest),
-					flags:    sessionFlagWriteEndCapable,
+					flags:    s.sessionCapabilityFlags(),
 				},
 				sessionID: s.id,
 				seq:       s.nextSend.Load(),
@@ -721,7 +732,12 @@ func (s *Session) Write(b []byte) (n int, err error) {
 		// Low entropy metadata doesn't fit in a session-control message.
 		// Do not piggyback when low entropy is enabled.
 		_, _, sendLowEntropy := s.lowEntropySendConfig()
-		if !sendLowEntropy && len(b) <= MaxSessionOpenPayload {
+		// A new packet client must not put payload into the first open
+		// request: until the server advertises its own capability we cannot
+		// know whether the peer can decrypt the derived payload nonce. The
+		// payload is queued as ordinary data below and sent after the
+		// response establishes the session.
+		if s.transportProtocol != common.PacketTransport && !sendLowEntropy && len(b) <= MaxSessionOpenPayload {
 			seg.metadata.(*sessionStruct).payloadLen = uint16(len(b))
 			seg.payload = make([]byte, len(b))
 			copy(seg.payload, b)
@@ -818,7 +834,7 @@ func (s *Session) CloseWrite() error {
 			metadata: &sessionStruct{
 				baseStruct: baseStruct{
 					protocol: uint8(openSessionRequest),
-					flags:    sessionFlagWriteEndCapable,
+					flags:    s.sessionCapabilityFlags(),
 				},
 				sessionID: s.id,
 				seq:       s.nextSend.Load(),
@@ -957,9 +973,37 @@ func (s *Session) notePeerSessionFlags(flags uint8) {
 	if flags&sessionFlagWriteEndCapable != 0 {
 		s.peerWriteEndCapable.Store(true)
 	}
+	if flags&sessionFlagPacketPayloadNonceCapable != 0 && s.transportProtocol == common.PacketTransport {
+		s.peerPayloadNonceCapable.Store(true)
+	}
 	s.peerCapabilityOnce.Do(func() {
 		close(s.peerCapabilityKnown)
 	})
+}
+
+// allowsLegacyPacketNonce reports whether this session's packet underlay
+// explicitly opted into the insecure shared metadata/payload AEAD nonce.
+// Standalone sessions not attached through a Mux default to legacy-compatible
+// behavior; Mux packet underlays default to fail-closed.
+func (s *Session) allowsLegacyPacketNonce() bool {
+	if s.transportProtocol != common.PacketTransport {
+		return true
+	}
+	if u, ok := s.conn.(*PacketUnderlay); ok {
+		return u.allowLegacyPacketNonce
+	}
+	return true
+}
+
+// sessionCapabilityFlags returns the capabilities this session advertises in
+// its open session message. Packet peers also advertise separate payload
+// nonces; stream peers already advance the nonce for every AEAD operation.
+func (s *Session) sessionCapabilityFlags() uint8 {
+	flags := uint8(sessionFlagWriteEndCapable)
+	if s.transportProtocol == common.PacketTransport {
+		flags |= sessionFlagPacketPayloadNonceCapable
+	}
+	return flags
 }
 
 // isWriteEndSegment reports whether seg is the peer's write-end frame.
@@ -1214,6 +1258,11 @@ func (s *Session) input(seg *segment) error {
 		if seg.Protocol() == openSessionRequest || seg.Protocol() == openSessionResponse {
 			s.notePeerSessionFlags(ss.flags)
 		}
+	}
+	if s.isClient && s.transportProtocol == common.PacketTransport && protocol == openSessionResponse &&
+		!s.peerPayloadNonceCapable.Load() && !s.allowsLegacyPacketNonce() {
+		releaseSegmentPayload(seg)
+		return ErrLegacyPacketNonceUnsupported
 	}
 
 	if seg.block != nil {
@@ -1523,11 +1572,12 @@ func (s *Session) inputData(seg *segment) error {
 				metadata: &sessionStruct{
 					baseStruct: baseStruct{
 						protocol: uint8(openSessionResponse),
-						// Advertise this server's write-end support. A client
-						// that predates the flag ignores the reserved byte;
-						// this server still never sends it a write end because
-						// such a client did not advertise support itself.
-						flags: sessionFlagWriteEndCapable,
+						// Advertise this server's write-end and packet
+						// payload-nonce support. A client that predates a
+						// flag ignores the reserved byte; this server still
+						// only uses the extended features that the client
+						// advertised in its open request.
+						flags: s.sessionCapabilityFlags(),
 					},
 					sessionID: s.id,
 					seq:       s.nextSend.Load(),
@@ -2335,6 +2385,7 @@ func (s *Session) output(seg *segment, remoteAddr net.Addr) error {
 			return fmt.Errorf("TCPUnderlay.writeOneSegment() failed: %v", err)
 		}
 	case common.PacketTransport:
+		seg.packetPayloadNonceDerived.Store(s.peerPayloadNonceCapable.Load())
 		err := s.conn.(*PacketUnderlay).writeOneSegment(seg, remoteAddr)
 		if err != nil {
 			if !stderror.IsNotReady(err) {

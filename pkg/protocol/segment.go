@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/enfein/mieru/v3/pkg/appctl/appctlpb"
@@ -93,6 +94,10 @@ type segment struct {
 	txTime    int64                    // most recent transmission time in microseconds since Unix epoch
 	txTimeout time.Duration            // need to receive ACK within this duration
 	block     cipher.BlockCipher       // cipher block to encrypt or decrypt the payload
+	// packetPayloadNonceDerived is set by Session.output when both packet
+	// peers advertised separate metadata/payload nonces. The receiver derives
+	// the same nonce from the metadata nonce and its peer capability state.
+	packetPayloadNonceDerived atomic.Bool
 
 	// recvOwner is the session whose unreadPayloadBytes counter includes this
 	// segment's payload. It is nil when the payload is not receive-accounted

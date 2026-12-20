@@ -30,7 +30,7 @@ import (
 )
 
 func TestSetServerUsersAtomicUpdates(t *testing.T) {
-	mux := NewMux(false)
+	mux := newInsecureLegacyPacketMuxForTest(false)
 	t.Cleanup(func() { _ = mux.Close() })
 	mux.SetServerUsers(rawUserMap("user-00", "password-00"))
 
@@ -66,7 +66,7 @@ func TestSetServerUsersAtomicUpdates(t *testing.T) {
 }
 
 func TestTCPUnderlayAcceptedBeforeReloadUsesCurrentGeneration(t *testing.T) {
-	mux := NewMux(false).SetServerUsers(rawUserMap("old-user", "old-password"))
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(rawUserMap("old-user", "old-password"))
 	t.Cleanup(func() { _ = mux.Close() })
 	underlay := mux.serverWrapTCPConn(nil, 1400, nil).(*StreamUnderlay)
 	t.Cleanup(func() { underlay.sessionCleanTicker.Stop() })
@@ -121,7 +121,7 @@ func TestTCPAcceptedBeforeReloadRejectsStaleCredentials(t *testing.T) {
 				oldPass = "old-password"
 			)
 			oldUsers := rawUserMap(oldUser, oldPass)
-			mux := NewMux(false).SetServerUsers(oldUsers)
+			mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(oldUsers)
 			t.Cleanup(func() { _ = mux.Close() })
 			underlay := mux.serverWrapTCPConn(nil, 1400, nil).(*StreamUnderlay)
 			t.Cleanup(func() { underlay.sessionCleanTicker.Stop() })
@@ -149,7 +149,7 @@ func TestTCPAcceptedBeforeReloadRejectsStaleCredentials(t *testing.T) {
 
 func TestTCPRepeatedReloadsUseFinalGeneration(t *testing.T) {
 	const reloads = 8
-	mux := NewMux(false).SetServerUsers(rawUserMap("reload-user-00", "reload-password-00"))
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(rawUserMap("reload-user-00", "reload-password-00"))
 	t.Cleanup(func() { _ = mux.Close() })
 
 	// These sockets are deliberately created before any reload and must not
@@ -184,7 +184,7 @@ func TestTCPRepeatedReloadsUseFinalGeneration(t *testing.T) {
 }
 
 func TestUDPDiscoveryUsesCurrentGenerationAndRetainsPolicySnapshot(t *testing.T) {
-	mux := NewMux(false).SetServerUsers(rawUserMap("old-user", "old-password"))
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(rawUserMap("old-user", "old-password"))
 	t.Cleanup(func() { _ = mux.Close() })
 	underlay := &PacketUnderlay{
 		serverUsers: &mux.serverUsers,
@@ -235,7 +235,7 @@ func TestMuxCloseFlushesServerUserCacheMetrics(t *testing.T) {
 	const userName = "close-flush-user"
 	credential := cipher.HashPassword([]byte(t.Name()), []byte(userName))
 	users := userMap(makeTestUser(userName, credential))
-	mux := NewMux(false).SetServerUsers(users)
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(users)
 	encrypted := encryptDiscoveryMetadata(t, credential, userName, users, true, newDummyMetadata())
 	_, _, authentication, err := mux.serverUsers.Discover(
 		encrypted,

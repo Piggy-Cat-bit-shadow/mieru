@@ -140,20 +140,27 @@ func TestSessionReadDrainsQueuedDataOnConcurrentClose(t *testing.T) {
 	}
 }
 
-func TestFirstPacketWritePiggyback(t *testing.T) {
+func TestPacketFirstWriteNegotiatesBeforePayload(t *testing.T) {
 	payload := []byte("first packet write")
 	s := NewSession(1, true, 1400, nil, nil)
 	s.transportProtocol = common.PacketTransport
 	s.forwardStateTo(sessionAttached)
-	segments, n, err := collectSessionSegments(t, s, 1, func() (int, error) {
+	segments, n, err := collectSessionSegments(t, s, 2, func() (int, error) {
 		return s.Write(payload)
 	})
 	if err != nil || n != len(payload) {
 		t.Fatalf("Write() = (%d, %v), want (%d, nil)", n, err, len(payload))
 	}
 	ss := segments[0].metadata.(*sessionStruct)
-	if ss.Protocol() != openSessionRequest || ss.payloadLen != uint16(len(payload)) || !bytes.Equal(segments[0].payload, payload) {
-		t.Fatalf("openSessionRequest segment = %v, want piggyback payload", segments[0])
+	if ss.Protocol() != openSessionRequest || ss.payloadLen != 0 || len(segments[0].payload) != 0 {
+		t.Fatalf("openSessionRequest segment = %v, want empty payload", segments[0])
+	}
+	if ss.flags&sessionFlagPacketPayloadNonceCapable == 0 {
+		t.Fatalf("openSessionRequest flags = %d, want packet payload nonce capability", ss.flags)
+	}
+	das := segments[1].metadata.(*dataAckStruct)
+	if das.Protocol() != dataClientToServer || !bytes.Equal(segments[1].payload, payload) {
+		t.Fatalf("data segment = %v, want first payload after open request", segments[1])
 	}
 }
 
@@ -187,13 +194,13 @@ func TestServerSessionWriteRightAfterAccept(t *testing.T) {
 		t.Fatalf("common.UnusedUDPPort() failed: %v", err)
 	}
 	address := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}
-	server := NewMux(false).SetServerUsers(users).
+	server := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(users).
 		SetEndpoints([]UnderlayProperties{NewUnderlayProperties(1400, common.PacketTransport, address, nil)})
 	if err := server.Start(); err != nil {
 		t.Fatalf("server.Start() failed: %v", err)
 	}
 	defer server.Close()
-	client := NewMux(true).
+	client := newInsecureLegacyPacketMuxForTest(true).
 		SetClientUserNamePassword("xiaochitang", cipher.HashPassword([]byte("kuiranbudong"), []byte("xiaochitang"))).
 		SetClientMultiplexFactor(0).
 		SetEndpoints([]UnderlayProperties{NewUnderlayProperties(1400, common.PacketTransport, nil, address)})
@@ -1365,7 +1372,7 @@ func TestPacketWriteThenCloseUnderLoss(t *testing.T) {
 		t.Fatalf("common.UnusedUDPPort() failed: %v", err)
 	}
 	address := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}
-	server := NewMux(false).
+	server := newInsecureLegacyPacketMuxForTest(false).
 		SetServerUsers(users).
 		SetPacketListenerFactory(&filterPacketListenerFactory{shouldDropWrite: newLossFilter(1001)}).
 		SetEndpoints([]UnderlayProperties{NewUnderlayProperties(1400, common.PacketTransport, address, nil)})
@@ -1374,7 +1381,7 @@ func TestPacketWriteThenCloseUnderLoss(t *testing.T) {
 	}
 	defer server.Close()
 
-	client := NewMux(true).
+	client := newInsecureLegacyPacketMuxForTest(true).
 		SetClientUserNamePassword("xiaochitang", cipher.HashPassword([]byte("kuiranbudong"), []byte("xiaochitang"))).
 		SetClientMultiplexFactor(2).
 		SetPacketDialer(&filterPacketDialer{shouldDropWrite: newLossFilter(2002)}).
@@ -1438,7 +1445,7 @@ func TestPacketCloseDoesNotBlockWhenWindowFullAndPathDead(t *testing.T) {
 		t.Fatalf("common.UnusedUDPPort() failed: %v", err)
 	}
 	address := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}
-	server := NewMux(false).
+	server := newInsecureLegacyPacketMuxForTest(false).
 		SetServerUsers(users).
 		SetPacketListenerFactory(&filterPacketListenerFactory{shouldDropWrite: dropWhenDead}).
 		SetEndpoints([]UnderlayProperties{NewUnderlayProperties(1400, common.PacketTransport, address, nil)})
@@ -1447,7 +1454,7 @@ func TestPacketCloseDoesNotBlockWhenWindowFullAndPathDead(t *testing.T) {
 	}
 	defer server.Close()
 
-	client := NewMux(true).
+	client := newInsecureLegacyPacketMuxForTest(true).
 		SetClientUserNamePassword("xiaochitang", cipher.HashPassword([]byte("kuiranbudong"), []byte("xiaochitang"))).
 		SetClientMultiplexFactor(4).
 		SetPacketDialer(&filterPacketDialer{shouldDropWrite: dropWhenDead}).

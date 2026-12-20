@@ -39,7 +39,7 @@ func (c *serverUserTestRemoteConn) RemoteAddr() net.Addr {
 func TestStreamServerSourceUserCacheIntegration(t *testing.T) {
 	const userName = "stream-cache-user"
 	credential := cipher.HashPassword([]byte(t.Name()), []byte(userName))
-	mux := NewMux(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
 	t.Cleanup(func() { _ = mux.Close() })
 
 	firstAddr := &net.TCPAddr{IP: net.ParseIP("198.51.100.20"), Port: 12001}
@@ -77,7 +77,7 @@ func TestStreamServerInvalidInitialSegmentsDoNotRefreshCache(t *testing.T) {
 	const userName = "stream-invalid-user"
 	credential := cipher.HashPassword([]byte(t.Name()), []byte(userName))
 	users := userMap(makeTestUser(userName, credential))
-	mux := NewMux(false).SetServerUsers(users)
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(users)
 	t.Cleanup(func() { _ = mux.Close() })
 	remoteAddr := &net.TCPAddr{IP: net.ParseIP("203.0.113.30"), Port: 13001}
 
@@ -141,7 +141,7 @@ func TestStreamServerInvalidInitialSegmentsDoNotRefreshCache(t *testing.T) {
 func TestStreamServerReplayDoesNotRefreshCache(t *testing.T) {
 	const userName = "stream-replay-user"
 	credential := cipher.HashPassword([]byte(t.Name()), []byte(userName))
-	mux := NewMux(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
 	t.Cleanup(func() { _ = mux.Close() })
 	remoteAddr := &net.TCPAddr{IP: net.ParseIP("192.0.2.40"), Port: 14001}
 	wire := buildServerUserStreamWire(t, credential, userName, testSessionSegment(openSessionRequest, 20, common.StreamTransport), nil, nil)
@@ -162,7 +162,7 @@ func TestStreamServerReplayDoesNotRefreshCache(t *testing.T) {
 func TestPacketServerSourceUserCacheIntegration(t *testing.T) {
 	const userName = "packet-cache-user"
 	credential := cipher.HashPassword([]byte(t.Name()), []byte(userName))
-	mux := NewMux(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
 	t.Cleanup(func() { _ = mux.Close() })
 
 	serverConn, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -267,7 +267,7 @@ func TestPacketServerSourceUserCacheIntegration(t *testing.T) {
 func TestPacketServerInvalidNewSessionsDoNotRefreshCache(t *testing.T) {
 	const userName = "packet-invalid-user"
 	credential := cipher.HashPassword([]byte(t.Name()), []byte(userName))
-	mux := NewMux(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
 	t.Cleanup(func() { _ = mux.Close() })
 	serverConn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -356,7 +356,7 @@ func TestPacketServerReloadAndStatsRace(t *testing.T) {
 	const userName = "packet-race-user"
 	credential := cipher.HashPassword([]byte(t.Name()), []byte(userName))
 	users := userMap(makeTestUser(userName, credential))
-	mux := NewMux(false).SetServerUsers(users)
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(users)
 	t.Cleanup(func() { _ = mux.Close() })
 	packet := &PacketUnderlay{
 		serverUsers: &mux.serverUsers,
@@ -402,7 +402,7 @@ func TestPacketServerReloadAndStatsRace(t *testing.T) {
 func TestRetiredGenerationAuthenticationRecordIsNoOp(t *testing.T) {
 	const userName = "retired-record-user"
 	credential := cipher.HashPassword([]byte(t.Name()), []byte(userName))
-	mux := NewMux(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(userMap(makeTestUser(userName, credential)))
 	t.Cleanup(func() { _ = mux.Close() })
 	source := serveruser.SourceFromAddr(&net.UDPAddr{IP: net.ParseIP("192.0.2.50"), Port: 15001})
 	metadata := testSessionSegment(openSessionRequest, 40, common.PacketTransport).metadata.Marshal()

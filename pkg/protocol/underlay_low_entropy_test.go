@@ -718,7 +718,7 @@ func TestPacketLowEntropyRetransmissionReencoding(t *testing.T) {
 			t.Fatalf("Unmarshal(metadata) transmission %d failed: %v", i, err)
 		}
 		receiver := &PacketUnderlay{baseUnderlay: *newBaseUnderlay(true, mtu, nil)}
-		received, err := receiver.parseDataAckSegment(metadatas[i], wires[i][:cipher.DefaultNonceSize], wires[i][packetNonHeaderPosition:], decryptBlock)
+		received, err := receiver.parseDataAckSegment(metadatas[i], wires[i][:cipher.DefaultNonceSize], wires[i][packetNonHeaderPosition:], decryptBlock, false)
 		if err != nil {
 			t.Fatalf("parseDataAckSegment() transmission %d failed: %v", i, err)
 		}

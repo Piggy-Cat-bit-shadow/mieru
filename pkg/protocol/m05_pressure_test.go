@@ -172,14 +172,14 @@ func TestM05PacketChaosPressureReleasesCounts(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	chaosStats := &chaosPacketStats{}
 
-	server := NewMux(false).
+	server := newInsecureLegacyPacketMuxForTest(false).
 		SetServerUsers(users).
 		SetPacketListenerFactory(&chaosPacketListenerFactory{baseSeed: 1001, stats: chaosStats}).
 		SetEndpoints([]UnderlayProperties{NewUnderlayProperties(1400, common.PacketTransport, address, nil)})
 	if err := server.Start(); err != nil {
 		t.Fatalf("server.Start() failed: %v", err)
 	}
-	client := NewMux(true).
+	client := newInsecureLegacyPacketMuxForTest(true).
 		SetClientUserNamePassword("xiaochitang", cipher.HashPassword([]byte("kuiranbudong"), []byte("xiaochitang"))).
 		SetClientMultiplexFactor(2).
 		SetPacketDialer(&chaosPacketDialer{baseSeed: 2002, stats: chaosStats}).

@@ -61,6 +61,7 @@ func TestStartListenIPAddress(t *testing.T) {
 			t.Cleanup(func() { server.Stop() })
 			if err := server.Store(&ServerConfig{
 				Config: listenConfig(address), StreamListenerFactory: factory, PacketListenerFactory: factory,
+				AllowInsecureLegacyPacketNonce: true,
 			}); err != nil {
 				t.Fatal(err)
 			}

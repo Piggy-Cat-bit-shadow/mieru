@@ -129,7 +129,7 @@ func m01NewClientMux(transport common.TransportProtocol, dialer apicommon.Dialer
 	} else {
 		properties = NewUnderlayProperties(1400, transport, nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1})
 	}
-	mux := NewMux(true).
+	mux := newInsecureLegacyPacketMuxForTest(true).
 		SetClientUserNamePassword(username, cipher.HashPassword(password, []byte(username))).
 		SetEndpoints([]UnderlayProperties{properties})
 	if dialer != nil {
@@ -421,7 +421,7 @@ func TestMuxCloseGateDialFailure(t *testing.T) {
 }
 
 func TestMuxStartAfterCloseRefused(t *testing.T) {
-	mux := NewMux(false).SetServerUsers(users).SetEndpoints([]UnderlayProperties{
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(users).SetEndpoints([]UnderlayProperties{
 		NewUnderlayProperties(1400, common.StreamTransport, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1}, nil),
 	})
 	if err := mux.Close(); err != nil {
@@ -534,7 +534,7 @@ func m01StartEchoServer(t *testing.T, transport common.TransportProtocol) string
 		properties = NewUnderlayProperties(1400, transport, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}, nil)
 		address = fmt.Sprintf("127.0.0.1:%d", port)
 	}
-	serverMux := NewMux(false).SetServerUsers(users).SetEndpoints([]UnderlayProperties{properties})
+	serverMux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(users).SetEndpoints([]UnderlayProperties{properties})
 	if err := serverMux.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -666,7 +666,7 @@ func TestMuxServerTCPAcceptAfterCloseClosesTransport(t *testing.T) {
 	defer listener.Close()
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	mux := NewMux(false).SetServerUsers(users)
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(users)
 	mux.SetStreamListenerFactory(&m01GateStreamListenerFactory{listener: listener, entered: entered, release: release})
 	properties := NewUnderlayProperties(1400, common.StreamTransport, listener.Addr(), nil)
 	var wg sync.WaitGroup
@@ -731,7 +731,7 @@ func TestMuxServerUDPAcceptAfterCloseClosesTransport(t *testing.T) {
 	conn := &m01TrackedPacketConn{PacketConn: raw, closed: closed}
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	mux := NewMux(false).SetServerUsers(users)
+	mux := newInsecureLegacyPacketMuxForTest(false).SetServerUsers(users)
 	mux.SetPacketListenerFactory(&m01GatePacketListenerFactory{conn: conn, entered: entered, release: release})
 	properties := NewUnderlayProperties(1400, common.PacketTransport, raw.LocalAddr(), nil)
 	var wg sync.WaitGroup
