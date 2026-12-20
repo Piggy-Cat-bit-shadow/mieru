@@ -222,14 +222,25 @@ func (c *Config) generateNoncePattern(seed int, unlockAll bool) {
 	}
 
 	if c.original.Nonce == nil || c.original.Nonce.MinLen == nil {
+		lower := 0
+		if !unlockAll {
+			lower = 6
+		}
+		upper := maxNoncePatternLen
+		if c.original.Nonce != nil && c.original.Nonce.MaxLen != nil {
+			if maxLen := int(c.original.Nonce.GetMaxLen()); maxLen < upper {
+				upper = maxLen
+			}
+		}
+		if lower > upper {
+			lower = upper
+		}
 		if unlockAll {
-			// Generate a random number in [0, maxNoncePatternLen]
-			minRange := maxNoncePatternLen + 1
-			n.MinLen = proto.Int32(int32(rng.FixedInt(minRange, fmt.Sprintf("%d:nonce.minLen", seed))))
+			// Generate a random number in [0, implicit upper bound].
+			n.MinLen = proto.Int32(int32(rng.FixedInt(upper+1, fmt.Sprintf("%d:nonce.minLen", seed))))
 		} else {
-			// Generate a random number in [6, maxNoncePatternLen]
-			minRange := maxNoncePatternLen + 1 - 6
-			n.MinLen = proto.Int32(int32(rng.FixedInt(minRange, fmt.Sprintf("%d:nonce.minLen", seed))) + 6)
+			// Generate a random number in [lower, implicit upper bound].
+			n.MinLen = proto.Int32(int32(lower + rng.FixedInt(upper-lower+1, fmt.Sprintf("%d:nonce.minLen", seed))))
 		}
 	}
 
