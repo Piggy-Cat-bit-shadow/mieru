@@ -43,6 +43,9 @@ type mieruServer struct {
 
 	config *ServerConfig
 	mux    *protocol.Mux
+	// started is set after the first successful Start. Stop keeps it set:
+	// a stopped server cannot be reconfigured with Store.
+	started bool
 }
 
 var _ Server = &mieruServer{}
@@ -69,6 +72,9 @@ func (ms *mieruServer) Store(config *ServerConfig) error {
 	defer ms.mu.Unlock()
 	if config == nil {
 		return fmt.Errorf("%w: server config is nil", ErrInvalidServerConfig)
+	}
+	if ms.running.Load() || ms.started {
+		return ErrStoreServerConfigAfterStart
 	}
 	if err := validateServerConfig(config.Config); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidServerConfig, err)
@@ -115,6 +121,7 @@ func (ms *mieruServer) Start() error {
 		return err
 	}
 	ms.running.Store(true)
+	ms.started = true
 	return nil
 }
 

@@ -45,6 +45,9 @@ type mieruClient struct {
 
 	config *ClientConfig
 	mux    *protocol.Mux
+	// started is set after the first successful Start. Stop keeps it set:
+	// a stopped client cannot be reused or reconfigured with Store.
+	started bool
 }
 
 var _ Client = &mieruClient{}
@@ -75,7 +78,7 @@ func (mc *mieruClient) Store(config *ClientConfig) error {
 	if config.Profile == nil {
 		return fmt.Errorf("%w: client config profile is nil", ErrInvalidClientConfig)
 	}
-	if mc.running.Load() {
+	if mc.running.Load() || mc.started {
 		return ErrStoreClientConfigAfterStart
 	}
 	if config.Profile.GetDialer() != nil {
@@ -108,6 +111,7 @@ func (mc *mieruClient) Start() error {
 	mux.SetReceiveByteQuota(mc.config.ReceiveByteQuota)
 	mc.mux = mux
 	mc.running.Store(true)
+	mc.started = true
 	return nil
 }
 
