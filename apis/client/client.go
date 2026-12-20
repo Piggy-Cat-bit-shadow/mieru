@@ -175,7 +175,16 @@ func (mc *mieruClient) DialContext(ctx context.Context, addr net.Addr) (net.Conn
 	conn, err := mux.DialContext(ctx)
 	if err != nil {
 		if errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
-			return nil, ErrClientIsNotRunning
+			// A closed pipe can also come from a stale underlay whose session is
+			// being pruned asynchronously while this client is still running.
+			// Report ErrClientIsNotRunning only when this exact Mux generation
+			// has actually been stopped or replaced.
+			mc.mu.Lock()
+			generationStopped := !mc.running.Load() || mc.mux != mux
+			mc.mu.Unlock()
+			if generationStopped {
+				return nil, ErrClientIsNotRunning
+			}
 		}
 		return nil, err
 	}

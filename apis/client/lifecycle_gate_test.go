@@ -114,3 +114,38 @@ func TestClientDialRacingStopIsRejected(t *testing.T) {
 		t.Fatalf("second Stop() failed: %v", err)
 	}
 }
+
+// A running client can lose one stale underlay while the Mux prunes its dead
+// session asynchronously. That dial error must stay the underlying error so
+// callers can retry it; it is not evidence that the whole client was stopped.
+func TestClientRunningClosedUnderlayErrorIsNotReportedAsStopped(t *testing.T) {
+	gate := &lifecycleGateDialer{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	gate.allow()
+	profile := generateClientProfile(t)
+	client := NewClient()
+	if err := client.Store(&ClientConfig{Profile: profile, Dialer: gate}); err != nil {
+		t.Fatalf("Store() failed: %v", err)
+	}
+	if err := client.Start(); err != nil {
+		t.Fatalf("Start() failed: %v", err)
+	}
+	defer func() {
+		if err := client.Stop(); err != nil {
+			t.Errorf("Stop() failed: %v", err)
+		}
+	}()
+
+	_, err := client.DialContext(context.Background(), &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 443})
+	if err == nil {
+		t.Fatal("DialContext unexpectedly succeeded through the closed underlay")
+	}
+	if errors.Is(err, ErrClientIsNotRunning) {
+		t.Fatalf("a closed stale underlay was misreported as a stopped client: %v", err)
+	}
+	if !client.IsRunning() {
+		t.Fatal("the running client was reported as stopped after one stale underlay failed")
+	}
+}
