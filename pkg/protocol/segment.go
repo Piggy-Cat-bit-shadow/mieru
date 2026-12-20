@@ -140,6 +140,21 @@ func (s *segment) Seq() (uint32, error) {
 	return 0, stderror.ErrUnsupported
 }
 
+// Sequence numbers are a 32-bit serial number space: the next sequence after
+// 0xffffffff is 0. Every live ARQ set here is bounded by segmentTreeCapacity
+// (4096), far below half of that space, so the signed modular difference is
+// unambiguous for every pair that can coexist in a queue/window.
+func seqBefore(a, b uint32) bool     { return int32(a-b) < 0 }
+func seqAtOrBefore(a, b uint32) bool { return int32(a-b) <= 0 }
+func seqAfter(a, b uint32) bool      { return int32(a-b) > 0 }
+func seqAtOrAfter(a, b uint32) bool  { return int32(a-b) >= 0 }
+func seqMax(a, b uint32) uint32 {
+	if seqAfter(a, b) {
+		return a
+	}
+	return b
+}
+
 // Fragment returns the fragment number of the segment.
 func (s *segment) Fragment() uint8 {
 	das, ok := s.metadata.(*dataAckStruct)
@@ -159,7 +174,7 @@ func (s *segment) Less(other *segment) bool {
 	if err != nil {
 		panic(fmt.Sprintf("%v Seq() failed: %v", other, err))
 	}
-	return mySeq < otherSeq
+	return seqBefore(mySeq, otherSeq)
 }
 
 func (s *segment) String() string {

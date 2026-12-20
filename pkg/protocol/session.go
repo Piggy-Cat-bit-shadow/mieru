@@ -1367,7 +1367,7 @@ func (s *Session) inputData(seg *segment) error {
 						return false
 					}
 					seq, _ := iter.Seq()
-					return seq < unAckSeq
+					return seqBefore(seq, unAckSeq)
 				})
 				if !deleted {
 					break
@@ -1421,6 +1421,26 @@ func (s *Session) inputData(seg *segment) error {
 			releaseSegmentPayload(seg)
 			return nil
 		}
+		// Serial-number comparisons are only unambiguous inside the receive
+		// window. Reject a peer-supplied sequence at or beyond the advertised
+		// window edge before it can enter the ordered receive buffer; this also
+		// keeps an authenticated malicious peer from mixing sequence values
+		// more than half the uint32 space apart into one B-tree.
+		nextRecv := s.nextRecv.Load()
+		// The sender may still have an entire previously advertised window in
+		// flight while our nextRecv has advanced and recvQueue holds unread
+		// segments, so the bound is the full tree capacity, not the remaining
+		// queue headroom.
+		windowEnd := nextRecv + uint32(segmentTreeCapacity)
+		seq, _ := seg.Seq()
+		if seqBefore(seq, nextRecv) || seqAtOrAfter(seq, windowEnd) {
+			s.recvMu.Unlock()
+			releaseSegmentPayload(seg)
+			if log.IsLevelEnabled(log.TraceLevel) {
+				log.Tracef("%v dropped %v outside receive window [%d, %d)", s, seg, nextRecv, windowEnd)
+			}
+			return nil
+		}
 		replaced, inserted := s.recvBuf.insertReplacing(seg)
 		if !inserted {
 			s.recvMu.Unlock()
@@ -1454,18 +1474,18 @@ func (s *Session) inputData(seg *segment) error {
 		s.requestPacketAck()
 		if s.remoteCloseRequested.Load() {
 			targetSeq := s.remoteCloseTargetSeq(s.remoteCloseSeq.Load())
-			if segSeq, err := seg.Seq(); err == nil && segSeq < math.MaxUint32 {
-				targetSeq = mathext.Max(targetSeq, segSeq+1)
+			if segSeq, err := seg.Seq(); err == nil {
+				targetSeq = seqMax(targetSeq, segSeq+1)
 			}
-			if targetSeq > s.remoteCloseSeq.Load() {
+			if seqAfter(targetSeq, s.remoteCloseSeq.Load()) {
 				s.remoteCloseSeq.Store(targetSeq)
 			}
 			curNextRecv := s.nextRecv.Load()
-			if curNextRecv >= targetSeq {
+			if seqAtOrAfter(curNextRecv, targetSeq) {
 				s.finishRemoteClose(false)
 				return nil
 			}
-			if curNextRecv > prevNextRecv {
+			if seqAfter(curNextRecv, prevNextRecv) {
 				s.remoteCloseDeadline.Store(s.clock.Now().UnixMicro() + s.remoteCloseGracePeriod().Microseconds())
 				s.wakePacketOutput()
 			}
@@ -1540,7 +1560,7 @@ func (s *Session) inputAck(seg *segment) error {
 					return false
 				}
 				seq, _ := iter.Seq()
-				return seq < unAckSeq
+				return seqBefore(seq, unAckSeq)
 			})
 			if !deleted {
 				break
@@ -1558,7 +1578,7 @@ func (s *Session) inputAck(seg *segment) error {
 		earlyRetransmitReady := false
 		s.sendBuf.Ascend(func(iter *segment) bool {
 			seq, _ := iter.Seq()
-			if seq > unAckSeq {
+			if seqAfter(seq, unAckSeq) {
 				return false
 			}
 			if seq == unAckSeq {
@@ -1592,13 +1612,13 @@ func (s *Session) inputClose(seg *segment) error {
 			}
 			nextRecv := s.nextRecv.Load()
 			targetSeq := s.remoteCloseTargetSeq(ss.seq)
-			if targetSeq <= nextRecv || ss.statusCode == uint8(statusQuotaExhausted) {
+			if seqAtOrBefore(targetSeq, nextRecv) || ss.statusCode == uint8(statusQuotaExhausted) {
 				if !s.remoteCloseRequested.Load() {
 					s.remoteCloseSeq.Store(targetSeq)
 					s.remoteCloseStatus.Store(uint32(ss.statusCode))
 					s.remoteCloseRequested.Store(true)
 				} else {
-					if targetSeq > s.remoteCloseSeq.Load() {
+					if seqAfter(targetSeq, s.remoteCloseSeq.Load()) {
 						s.remoteCloseSeq.Store(targetSeq)
 					}
 					if ss.statusCode == uint8(statusQuotaExhausted) {
@@ -1616,10 +1636,10 @@ func (s *Session) inputClose(seg *segment) error {
 				s.remoteCloseStatus.Store(uint32(ss.statusCode))
 				s.remoteCloseDeadline.Store(s.clock.Now().UnixMicro() + s.remoteCloseGracePeriod().Microseconds())
 				s.remoteCloseRequested.Store(true)
-			} else if targetSeq > s.remoteCloseSeq.Load() {
+			} else if seqAfter(targetSeq, s.remoteCloseSeq.Load()) {
 				s.remoteCloseSeq.Store(targetSeq)
 			}
-			if ss.seq > nextRecv {
+			if seqAfter(ss.seq, nextRecv) {
 				s.requestPacketAck()
 			}
 			s.wakePacketOutput()
@@ -1733,13 +1753,13 @@ func (s *Session) moveRecvBufToRecvQueueLocked() error {
 		nextRecv := s.nextRecv.Load()
 		seg, deleted := s.recvBuf.DeleteMinIf(func(iter *segment) bool {
 			seq, _ := iter.Seq()
-			return seq <= nextRecv
+			return seqAtOrBefore(seq, nextRecv)
 		})
 		if seg == nil || !deleted {
 			return nil
 		}
 		seq, _ := seg.Seq()
-		if seq < nextRecv {
+		if seqBefore(seq, nextRecv) {
 			// Duplicate of data the application can already read. Drop it and
 			// return its accounting; it must not be counted or delivered
 			// twice.
@@ -1787,7 +1807,7 @@ func (s *Session) writeChunk(b []byte) (n int, err error) {
 		timeC = time.After(time.Until(time.UnixMicro(writeDeadline)))
 	}
 
-	seqBeforeWrite, _ := s.sendQueue.MinSeq()
+	seqBeforeWrite, seqBeforeWriteErr := s.sendQueue.MinSeq()
 
 	// Determine number of fragments to write.
 	nFragment := 1
@@ -1907,7 +1927,7 @@ func (s *Session) writeChunk(b []byte) (n int, err error) {
 		}
 
 		seqAfterWrite, err := s.sendQueue.MinSeq()
-		if err != nil || seqAfterWrite > seqBeforeWrite {
+		if err != nil || seqBeforeWriteErr != nil || seqAfter(seqAfterWrite, seqBeforeWrite) {
 			break
 		} else {
 			time.Sleep(backPressureDelay) // add back pressure if send queue is not moving
@@ -2002,7 +2022,7 @@ func (s *Session) runOutputOncePacket() {
 	}
 
 	if s.remoteCloseRequested.Load() && s.recvQueue.Remaining() > 0 && s.clock.Now().UnixMicro() >= s.remoteCloseDeadline.Load() {
-		s.finishRemoteClose(s.nextRecv.Load() < s.remoteCloseTargetSeq(s.remoteCloseSeq.Load()))
+		s.finishRemoteClose(seqBefore(s.nextRecv.Load(), s.remoteCloseTargetSeq(s.remoteCloseSeq.Load())))
 		return
 	}
 
@@ -2504,10 +2524,10 @@ func (s *Session) finalizeClose() {
 func (s *Session) remoteCloseTargetSeq(candidateSeq uint32) uint32 {
 	targetSeq := candidateSeq
 	if s.remoteCloseRequested.Load() {
-		targetSeq = mathext.Max(targetSeq, s.remoteCloseSeq.Load())
+		targetSeq = seqMax(targetSeq, s.remoteCloseSeq.Load())
 	}
-	if maxBufSeq, err := s.recvBuf.MaxSeq(); err == nil && maxBufSeq < math.MaxUint32 {
-		targetSeq = mathext.Max(targetSeq, maxBufSeq+1)
+	if maxBufSeq, err := s.recvBuf.MaxSeq(); err == nil {
+		targetSeq = seqMax(targetSeq, maxBufSeq+1)
 	}
 	return targetSeq
 }
